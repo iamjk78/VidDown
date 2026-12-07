@@ -93,6 +93,8 @@ class Runner:
         self._target_checked = -1e9
         self.captcha_sender = None                          # async (jid, obrázek) -> None; posílá captchu uživateli (Telegram)
         self.k2s_waiters: dict[int, asyncio.Future] = {}    # jid -> čekání na odpověď na captchu
+        self.k2s_api: set[int] = set()                      # úlohy Keep2Share ve fázi API (odkaz, odpočet, captcha); jen jedna naráz
+        self.k2s_dl_sem: asyncio.Semaphore | None = None    # kolik souborů Keep2Share se smí stahovat naráz (k2s_parallel)
         self.secrets = None                                 # Secrets (přihlášení Keep2Share); bez nich běží anonymně
 
     # ------------------------------------------------------------ pomocné
@@ -786,12 +788,14 @@ class Runner:
         return k2s.file_id_of(url or "") is not None
 
     def _k2s_busy(self) -> bool:
-        """Pruh Keep2Share je obsazený, pokud v něm něco běží (stahuje se, čeká na odpočet nebo na captchu)."""
-        for jid in self.running:
-            j = self.db.get(jid)
-            if j and self.is_k2s(j["url"]):
-                return True
-        return False
+        """Pruh Keep2Share je obsazený, dokud některý soubor čeká na odkaz z API (odpočet nebo captcha). Stahování hotového
+        odkazu pruh nezamyká: další soubor může mezitím začít svůj odpočet, jen se jeho stahování čeká na volný slot."""
+        return bool(self.k2s_api)
+
+    def _k2s_sem(self, s: dict) -> asyncio.Semaphore:
+        if self.k2s_dl_sem is None:                          # při změně nastavení se projeví po restartu
+            self.k2s_dl_sem = asyncio.Semaphore(max(1, int(s.get("k2s_parallel", 1) or 1)))
+        return self.k2s_dl_sem
 
     def _normal_running(self) -> int:
         """Počet běžících úloh mimo pruh Keep2Share (jen ty se počítají do souběžnosti fronty)."""
@@ -866,6 +870,7 @@ class Runner:
         self.db.update(job["id"], method="k2s")
         retry = self._k2s_retry_s(s)
         client = k2s.Client()
+        self.k2s_api.add(job["id"])
         try:
             login = self.secrets.k2s_login() if self.secrets is not None else None
             token = (self.secrets.k2s_token() or None) if login else None
@@ -904,8 +909,8 @@ class Runner:
                         continue
                     raise
         finally:
+            self.k2s_api.discard(job["id"])                 # odkaz je znám: pruh se uvolní pro další soubor
             client.close()
-        self.db.update(job["id"], stage="download", eta=None)
         name = self._name(job, info)
         url_ext = PurePosixPath(unquote(urlparse(link).path)).suffix
         sfx = PurePosixPath(name).suffix                                 # „Film 1.5“ nemá příponu: za příponu se bere jen písmeno + alfanumerika
@@ -913,7 +918,11 @@ class Runner:
         fname = name if has_ext else name + (url_ext or ".bin")
         staging.mkdir(parents=True, exist_ok=True)
         dest = staging / fname
-        size = await k2s.fetch_file(link, dest, on_progress, holder.check)
+        self.db.update(job["id"], stage="wait", eta=None)           # odkaz je, čeká se na volný slot stahování
+        async with self._k2s_sem(s):
+            holder.check()
+            self.db.update(job["id"], stage="download", eta=None)
+            size = await k2s.fetch_file(link, dest, on_progress, holder.check)
         return {"file": dest, "thumb": None, "log": f"Keep2Share: staženo {size} B"}
 
     async def _dl_ytdlp(self, job, info, ctx, staging, holder, on_progress):

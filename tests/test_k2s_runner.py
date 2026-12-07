@@ -303,3 +303,46 @@ def test_wait_uses_time_wait_from_server(rt, monkeypatch, tmp_path):
     ScriptedClient.script = [k2s.K2SError("čeká", 41, "wait", wait_seconds=300), "https://dl.example.test/f.rar"]
     jid, res = run_job(r, db, monkeypatch)
     assert waits == [305.0] and res["file"].exists()
+
+
+def test_next_file_gets_its_link_while_the_previous_one_downloads(rt, monkeypatch):
+    """Odkaz (a odpočet) dalšího souboru nečeká na dokončení stahování předchozího; jeho stahování čeká na volný slot."""
+    r, db = rt
+    URL2 = "https://k2s.cc/file/def456/druhy.rar"
+    ScriptedClient.script = ["https://cdn.example/a.mkv", "https://cdn.example/b.mkv"]
+    started = []
+
+    async def main():
+        release = asyncio.Event()
+
+        async def fetch(url, dest, on_progress, check, transport=None):
+            started.append(url)
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_bytes(b"x")
+            if url.endswith("a.mkv"):
+                await release.wait()
+            return 1
+        monkeypatch.setattr(runner_mod.k2s, "fetch_file", fetch)
+        ja, jb = db.add(URL, status="running"), db.add(URL2, status="running")
+        ta = asyncio.create_task(r._dl_k2s(db.get(ja), {}, r.ctx(), r.staging(ja), ProcHolder(), lambda **kw: None))
+        for _ in range(100):                             # čekání, až se A dostane do stahování
+            if started:
+                break
+            await asyncio.sleep(0.01)
+        assert not r._k2s_busy()                         # A stahuje: pruh API je volný
+        tb = asyncio.create_task(r._dl_k2s(db.get(jb), {}, r.ctx(), r.staging(jb), ProcHolder(), lambda **kw: None))
+        for _ in range(100):                             # B dostane odkaz z API
+            if len(ScriptedClient.calls) >= 2:
+                break
+            await asyncio.sleep(0.01)
+        await asyncio.sleep(0.05)
+        assert len(ScriptedClient.calls) >= 2            # B už má odkaz z API, zatímco A ještě stahuje
+        assert started == ["https://cdn.example/a.mkv"]  # B ještě nestahuje: čeká na volný slot
+        assert not ta.done()
+        release.set()
+        res_a, res_b = await asyncio.wait_for(asyncio.gather(ta, tb), 5)
+        assert started == ["https://cdn.example/a.mkv", "https://cdn.example/b.mkv"]
+        return res_a, res_b
+
+    res_a, res_b = asyncio.run(main())
+    assert res_a["file"].exists() and res_b["file"].exists()
