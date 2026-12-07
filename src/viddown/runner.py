@@ -93,8 +93,7 @@ class Runner:
         self._target_checked = -1e9
         self.captcha_sender = None                          # async (jid, obrázek) -> None; posílá captchu uživateli (Telegram)
         self.k2s_waiters: dict[int, asyncio.Future] = {}    # jid -> čekání na odpověď na captchu
-        self.k2s_api: set[int] = set()                      # úlohy Keep2Share ve fázi API (odkaz, odpočet, captcha); jen jedna naráz
-        self.k2s_dl_sem: asyncio.Semaphore | None = None    # kolik souborů Keep2Share se smí stahovat naráz (k2s_parallel)
+        self.k2s_pending: dict[int, dict] = {}              # jid -> nevyřešená captcha {ch, img, fut, sent}: posílá se jen jednou
         self.secrets = None                                 # Secrets (přihlášení Keep2Share); bez nich běží anonymně
 
     # ------------------------------------------------------------ pomocné
@@ -788,14 +787,13 @@ class Runner:
         return k2s.file_id_of(url or "") is not None
 
     def _k2s_busy(self) -> bool:
-        """Pruh Keep2Share je obsazený, dokud některý soubor čeká na odkaz z API (odpočet nebo captcha). Stahování hotového
-        odkazu pruh nezamyká: další soubor může mezitím začít svůj odpočet, jen se jeho stahování čeká na volný slot."""
-        return bool(self.k2s_api)
-
-    def _k2s_sem(self, s: dict) -> asyncio.Semaphore:
-        if self.k2s_dl_sem is None:                          # při změně nastavení se projeví po restartu
-            self.k2s_dl_sem = asyncio.Semaphore(max(1, int(s.get("k2s_parallel", 1) or 1)))
-        return self.k2s_dl_sem
+        """Pruh Keep2Share je obsazený, pokud v něm něco běží (stahuje se, čeká na odpočet nebo na captchu).
+        Účet zdarma smí stahovat jen jeden soubor, proto se další nezačne, dokud předchozí neskončí."""
+        for jid in self.running:
+            j = self.db.get(jid)
+            if j and self.is_k2s(j["url"]):
+                return True
+        return False
 
     def _normal_running(self) -> int:
         """Počet běžících úloh mimo pruh Keep2Share (jen ty se počítají do souběžnosti fronty)."""
@@ -822,34 +820,55 @@ class Runner:
             await asyncio.sleep(min(10.0, left))
 
     async def _k2s_ask_captcha(self, job: dict, client, holder: ProcHolder, s: dict):
-        """Vyžádá captchu od API, pošle obrázek uživateli a čeká na jeho odpověď. Vrací (výzva, odpověď) nebo (None, None).
-        (None, None) znamená „zatím nejde vyřešit“ – volající počká a zkusí to znovu. Chyby API ani Telegramu úlohu neshodí."""
-        if self.captcha_sender is None:                                       # bez Telegramu nejde captchu vyřešit: úloha počká
-            return None, None
-        try:
-            ch = await asyncio.to_thread(client.request_captcha)
-            img = await asyncio.to_thread(client.captcha_image, ch)
-        except k2s.K2SError as e:
-            log.info("úloha %s: captchu nejde získat (%s)", job["id"], e.kind)
-            return None, None
-        fut = asyncio.get_running_loop().create_future()
-        self.k2s_waiters[job["id"]] = fut
-        try:
-            self.db.update(job["id"], stage="captcha", eta=None)
-            try:
-                await self.captcha_sender(job["id"], img)
-            except Exception as e:  # noqa: BLE001 – Telegram není připojen nebo odeslání selhalo: počká se
-                log.warning("úloha %s: captchu nejde poslat do Telegramu: %s", job["id"], e)
+        """Vrací (výzva, odpověď) nebo (None, None) (zatím nejde vyřešit: volající počká a zkusí to znovu).
+        Captcha se pošle uživateli jen jednou a čeká se na její odpověď; nová se nevyžádá, dokud na tu první někdo neodpoví
+        nebo dokud se úloha nezruší. Odpověď přijatá až po čase limitu se použije při dalším pokusu (opakované zprávy v Telegramu se tak nedějí)."""
+        jid = job["id"]
+        pend = self.k2s_pending.get(jid)
+        if pend is None:
+            if self.captcha_sender is None:                                   # bez Telegramu nejde captchu vyřešit: úloha počká
                 return None, None
+            try:
+                ch = await asyncio.to_thread(client.request_captcha)
+                img = await asyncio.to_thread(client.captcha_image, ch)
+            except k2s.K2SError as e:
+                log.info("úloha %s: captchu nejde získat (%s)", jid, e.kind)
+                return None, None
+            pend = {"ch": ch, "img": img, "fut": asyncio.get_running_loop().create_future(), "sent": False}
+            self.k2s_pending[jid] = pend
+            self.k2s_waiters[jid] = pend["fut"]
+        if not pend["sent"]:                                                  # odeslání selhalo: zkusí se znovu jen tato captcha
+            self.db.update(jid, stage="captcha", eta=None)
+            try:
+                await self.captcha_sender(jid, pend["img"])
+                pend["sent"] = True
+            except Exception as e:  # noqa: BLE001 – Telegram není připojen nebo odeslání selhalo: počká se
+                log.warning("úloha %s: captchu nejde poslat do Telegramu: %s", jid, e)
+                return None, None
+        fut = pend["fut"]
+        if not fut.done():
+            self.db.update(jid, stage="captcha", eta=None)
             limit = time.monotonic() + float(s.get("k2s_captcha_minutes", 30) or 30) * 60
             while not fut.done():
                 holder.check()
-                if time.monotonic() >= limit:
-                    return None, None
-                await asyncio.sleep(1.0)
-            return ch, fut.result()
-        finally:
-            self.k2s_waiters.pop(job["id"], None)
+                left = limit - time.monotonic()
+                if left <= 0:
+                    return None, None                                         # odpověď se čeká dál, ale captcha se znovu neposílá
+                await asyncio.wait({fut}, timeout=min(1.0, left))             # probudí se hned po odpovědi nebo po nové captchě
+        self.k2s_pending.pop(jid, None)
+        self.k2s_waiters.pop(jid, None)
+        if pend.get("renew"):                                                 # uživatel chce novou captchu: pošle se jedna nová
+            return await self._k2s_ask_captcha(job, client, holder, s)
+        return pend["ch"], fut.result()
+
+    def renew_captcha(self, jid: int) -> bool:
+        """Tlačítko „Nová captcha“: zruší čekající captchu, další pokus pošle jednu novou. False, pokud žádná nečeká."""
+        pend = self.k2s_pending.get(jid)
+        if pend is None or pend["fut"].done():
+            return False
+        pend["renew"] = True
+        pend["fut"].set_result(None)
+        return True
 
     def answer_captcha(self, jid: int, answer: str) -> bool:
         """Odpověď uživatele na captchu (volá Telegram). Vrací False, pokud na ni úloha nečeká."""
@@ -870,7 +889,6 @@ class Runner:
         self.db.update(job["id"], method="k2s")
         retry = self._k2s_retry_s(s)
         client = k2s.Client()
-        self.k2s_api.add(job["id"])
         try:
             login = self.secrets.k2s_login() if self.secrets is not None else None
             token = (self.secrets.k2s_token() or None) if login else None
@@ -909,7 +927,8 @@ class Runner:
                         continue
                     raise
         finally:
-            self.k2s_api.discard(job["id"])                 # odkaz je znám: pruh se uvolní pro další soubor
+            self.k2s_pending.pop(job["id"], None)
+            self.k2s_waiters.pop(job["id"], None)
             client.close()
         name = self._name(job, info)
         url_ext = PurePosixPath(unquote(urlparse(link).path)).suffix
@@ -918,11 +937,8 @@ class Runner:
         fname = name if has_ext else name + (url_ext or ".bin")
         staging.mkdir(parents=True, exist_ok=True)
         dest = staging / fname
-        self.db.update(job["id"], stage="wait", eta=None)           # odkaz je, čeká se na volný slot stahování
-        async with self._k2s_sem(s):
-            holder.check()
-            self.db.update(job["id"], stage="download", eta=None)
-            size = await k2s.fetch_file(link, dest, on_progress, holder.check)
+        self.db.update(job["id"], stage="download", eta=None)
+        size = await k2s.fetch_file(link, dest, on_progress, holder.check)
         return {"file": dest, "thumb": None, "log": f"Keep2Share: staženo {size} B"}
 
     async def _dl_ytdlp(self, job, info, ctx, staging, holder, on_progress):

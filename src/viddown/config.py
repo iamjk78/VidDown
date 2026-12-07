@@ -124,7 +124,6 @@ DEFAULTS: dict = {
     "catalog_hour_limit": 600,              # nejvýš tolik dotazů na jeden web za hodinu při zjišťování podrobností a stránek (0 = bez stropu)
     "k2s_enabled": True,                    # Keep2Share přes oficiální API (viz resolvers/k2s.py); jen pro adresy k2s.cc / keep2share.cc
     "k2s_retry_minutes": 60,                # jak často se čekající položka Keep2Share zkouší znovu (min 15, max 1440)
-    "k2s_parallel": 1,                      # kolik souborů Keep2Share se smí stahovat naráz (výchozí 1; odkazy se získávají i během stahování)
     "k2s_captcha_minutes": 30,              # jak dlouho se čeká na odpověď na captchu z Telegramu (5–120)
     "catalog_gap": 3,                       # pauza mezi dotazy na stejný web při zjišťování podrobností (s, 0–60)
     "catalog_auto": False,                  # automaticky hledat nová videa ve zdrojích (jen nenabídnutá; v rozvrhu, je-li zapnutý)
@@ -178,7 +177,7 @@ ENV_MAP = {
 
 _lock = threading.RLock()
 
-RANGES = {"port": (1, 65535), "probe_concurrency": (1, 16), "k2s_retry_minutes": (15, 1440), "k2s_parallel": (1, 3), "k2s_captcha_minutes": (5, 120)}           # další meze se přidávají sem; mimo rozsah = chyba při ukládání, oříznutí při čtení
+RANGES = {"port": (1, 65535), "probe_concurrency": (1, 16), "k2s_retry_minutes": (15, 1440), "k2s_captcha_minutes": (5, 120)}           # další meze se přidávají sem; mimo rozsah = chyba při ukládání, oříznutí při čtení
 
 
 SLEEP_HOSTS_MAX = 50

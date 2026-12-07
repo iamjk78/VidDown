@@ -305,44 +305,93 @@ def test_wait_uses_time_wait_from_server(rt, monkeypatch, tmp_path):
     assert waits == [305.0] and res["file"].exists()
 
 
-def test_next_file_gets_its_link_while_the_previous_one_downloads(rt, monkeypatch):
-    """Odkaz (a odpočet) dalšího souboru nečeká na dokončení stahování předchozího; jeho stahování čeká na volný slot."""
+
+def test_next_file_waits_until_the_previous_download_ends(rt, monkeypatch):
+    """Účet zdarma smí stahovat jen jeden soubor: pruh zůstává obsazený, dokud předchozí stahování neskončí."""
     r, db = rt
-    URL2 = "https://k2s.cc/file/def456/druhy.rar"
-    ScriptedClient.script = ["https://cdn.example/a.mkv", "https://cdn.example/b.mkv"]
-    started = []
+    ScriptedClient.script = ["https://cdn.example/a.mkv"]
 
     async def main():
         release = asyncio.Event()
 
         async def fetch(url, dest, on_progress, check, transport=None):
-            started.append(url)
             dest.parent.mkdir(parents=True, exist_ok=True)
             dest.write_bytes(b"x")
-            if url.endswith("a.mkv"):
-                await release.wait()
+            await release.wait()
             return 1
         monkeypatch.setattr(runner_mod.k2s, "fetch_file", fetch)
-        ja, jb = db.add(URL, status="running"), db.add(URL2, status="running")
+        ja = db.add(URL, status="running")
+        r.running[ja] = (None, None)                     # úloha je v běhu (jako ve frontě)
         ta = asyncio.create_task(r._dl_k2s(db.get(ja), {}, r.ctx(), r.staging(ja), ProcHolder(), lambda **kw: None))
-        for _ in range(100):                             # čekání, až se A dostane do stahování
-            if started:
-                break
-            await asyncio.sleep(0.01)
-        assert not r._k2s_busy()                         # A stahuje: pruh API je volný
-        tb = asyncio.create_task(r._dl_k2s(db.get(jb), {}, r.ctx(), r.staging(jb), ProcHolder(), lambda **kw: None))
-        for _ in range(100):                             # B dostane odkaz z API
-            if len(ScriptedClient.calls) >= 2:
-                break
-            await asyncio.sleep(0.01)
         await asyncio.sleep(0.05)
-        assert len(ScriptedClient.calls) >= 2            # B už má odkaz z API, zatímco A ještě stahuje
-        assert started == ["https://cdn.example/a.mkv"]  # B ještě nestahuje: čeká na volný slot
-        assert not ta.done()
+        assert r._k2s_busy() is True                     # A stahuje: pruh je obsazený
         release.set()
-        res_a, res_b = await asyncio.wait_for(asyncio.gather(ta, tb), 5)
-        assert started == ["https://cdn.example/a.mkv", "https://cdn.example/b.mkv"]
-        return res_a, res_b
+        await asyncio.wait_for(ta, 5)
+        r.running.pop(ja, None)
+        assert r._k2s_busy() is False
+    asyncio.run(main())
 
-    res_a, res_b = asyncio.run(main())
-    assert res_a["file"].exists() and res_b["file"].exists()
+
+def test_captcha_is_sent_once_and_a_late_answer_is_still_used(rt, monkeypatch):
+    """Nevyřešená captcha se uživateli neposílá znovu (ani nevyžádá nová); odpověď přijatá po limitu se použije."""
+    r, db = rt
+    jid = db.add(URL, status="running")
+    job = db.get(jid)
+    sent, requested = [], []
+
+    class C:
+        def request_captcha(self):
+            requested.append(1)
+            return ScriptedClient.challenge
+
+        def captcha_image(self, ch):
+            return b"img"
+
+    async def sender(j, image):
+        sent.append(j)
+    r.captcha_sender = sender
+    holder = ProcHolder()
+
+    async def main():
+        first = await r._k2s_ask_captcha(job, C(), holder, {"k2s_captcha_minutes": 0.001})
+        second = await r._k2s_ask_captcha(job, C(), holder, {"k2s_captcha_minutes": 0.001})
+        assert first == (None, None) and second == (None, None)
+        assert sent == [jid] and len(requested) == 1          # jedna zpráva, jedna captcha z API
+        assert r.answer_captcha(jid, "abc") is True           # odpověď přijde až po limitu
+        third = await r._k2s_ask_captcha(job, C(), holder, {"k2s_captcha_minutes": 0.001})
+        return third
+    ch, answer = asyncio.run(main())
+    assert answer == "abc" and ch == ScriptedClient.challenge
+    assert sent == [jid] and len(requested) == 1
+
+
+def test_renew_sends_one_new_captcha_and_answers_go_to_it(rt, monkeypatch):
+    """Tlačítko „Nová captcha“ zruší čekající captchu a pošle jednu novou; odpověď patří nové."""
+    r, db = rt
+    jid = db.add(URL, status="running")
+    job = db.get(jid)
+    sent, requested = [], []
+
+    class C:
+        def request_captcha(self):
+            requested.append(1)
+            return k2s.Challenge(challenge=f"CH{len(requested)}")
+
+        def captcha_image(self, ch):
+            return b"img"
+
+    async def sender(j, image):
+        sent.append(j)
+    r.captcha_sender = sender
+
+    async def main():
+        assert r.renew_captcha(jid) is False                 # nic nečeká
+        task = asyncio.create_task(r._k2s_ask_captcha(job, C(), ProcHolder(), {"k2s_captcha_minutes": 5}))
+        await asyncio.sleep(0.05)
+        assert r.renew_captcha(jid) is True
+        await asyncio.sleep(0.05)
+        assert len(sent) == 2 and len(requested) == 2        # nová captcha se poslala jednou
+        assert r.answer_captcha(jid, "xyz") is True
+        return await asyncio.wait_for(task, 5)
+    ch, answer = asyncio.run(main())
+    assert answer == "xyz" and ch.challenge == "CH2"

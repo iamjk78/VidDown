@@ -6,6 +6,7 @@ podle nastavení stáhne hned nebo se zeptá tlačítky. Dál hlásí jen chyby 
 from __future__ import annotations
 
 import asyncio
+import json
 import re
 import logging
 import time
@@ -33,6 +34,7 @@ class TelegramBot:
         self._offset_token: str | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         self._captcha_msgs: dict[int, int] = {}            # id zprávy s captchou -> číslo položky
+        self._captcha_cur: dict[int, int] = {}             # číslo položky -> id aktuální zprávy s captchou (starší odpovědi se nepřijímají)
         runner.captcha_sender = self.send_captcha            # captcha z Keep2Share posílá runner sem (viz runner._k2s_ask_captcha)
 
     # ------------------------------------------------------------ stav
@@ -98,6 +100,9 @@ class TelegramBot:
                 jid = self._captcha_msgs[rt["message_id"]]
                 if jid not in pending:
                     return False                                              # tahle captcha už vyřízená nebo zrušená
+                if getattr(self, "_captcha_cur", {}).get(jid, rt["message_id"]) != rt["message_id"]:   # starší captcha (byla vyměněna za novou)
+                    await self.send(t(self.lang(), "k2s_captcha_old", id=jid))
+                    return True
             elif len(pending) == 1:
                 jid = next(iter(pending))
             if jid is not None and re.fullmatch(r"[A-Za-z0-9]{2,32}", t_):   # kód z captchy je jen písmena a číslice (ne adresa ani věta)
@@ -113,13 +118,17 @@ class TelegramBot:
         chat = self.chat()
         if not chat or self.state != "ok" or not self._client or not self._token:
             raise RuntimeError("Telegram není připojen")
+        kb = {"inline_keyboard": [[{"text": t(self.lang(), "k2s_captcha_new"), "callback_data": f"k2sn:{jid}"}]]}
         r = await self._client.post(API.format(token=self._token, method="sendPhoto"),
-                                    data={"chat_id": chat, "caption": t(self.lang(), "k2s_captcha", id=jid)},
+                                    data={"chat_id": chat, "caption": t(self.lang(), "k2s_captcha", id=jid),
+                                          "reply_markup": json.dumps(kb)},
                                     files={"photo": ("captcha.png", image, "image/png")}, timeout=30)
         data = r.json()
         if not data.get("ok"):
             raise RuntimeError(data.get("description") or f"HTTP {r.status_code}")
-        self._captcha_msgs[int(data["result"]["message_id"])] = jid
+        mid = int(data["result"]["message_id"])
+        self._captcha_msgs[mid] = jid
+        self.__dict__.setdefault("_captcha_cur", {})[jid] = mid
         for old in [m for m, j in self._captcha_msgs.items() if j not in self.runner.k2s_waiters][:-20]:
             self._captcha_msgs.pop(old, None)
 
@@ -220,6 +229,11 @@ class TelegramBot:
                 await self._app_action(jid)
                 return
             jid = int(jid or 0)
+            if action == "k2sn":                                              # „Nová captcha“ u položky Keep2Share
+                ok = self.runner.renew_captcha(jid)
+                await self.call("answerCallbackQuery", callback_query_id=cq["id"],
+                                text=t(L, "k2s_captcha_renewed") if ok else "—")
+                return
             if action == "ok":
                 ok = self.runner.confirm(jid)
                 await self.call("answerCallbackQuery", callback_query_id=cq["id"], text=t(L, "queued") if ok else "—")
