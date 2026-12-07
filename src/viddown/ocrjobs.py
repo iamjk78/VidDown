@@ -107,14 +107,22 @@ def append_text(data: Path, job_id: int, source: str, text: str, confidence: flo
         os.replace(tmp, path)
 
 
-def first_text(data: Path) -> str | None:
-    """Text z prvního datového řádku text.csv (nejnovější přečtení), nebo None. Jen tvar kódu captchy (2–32 písmen/číslic)."""
+def first_text(data: Path, since: float | None = None) -> str | None:
+    """Text z prvního datového řádku text.csv (nejnovější přečtení), nebo None. Jen tvar kódu captchy (2–32 písmen/číslic).
+    `since` (epoch s): řádek musí vzniknout po tomto čase, jinak je to přečtení staré captchy a vrací se None."""
     import re
     with _TEXT_LOCK:
         rows = _read_text_rows(text_csv_path(data))
     body = rows[1:] if rows and rows[0] == TEXT_CSV_HEAD else rows
     if not body or len(body[0]) < 5:
         return None
+    if since is not None:
+        try:
+            made = time.mktime(time.strptime(body[0][0], "%Y-%m-%d %H:%M:%S"))
+        except (ValueError, OverflowError):
+            return None
+        if made < int(since):                          # čas v souboru je na sekundy, proto se porovnává s dolní mezí sekundy
+            return None
     text = body[0][4].strip()
     return text if re.fullmatch(r"[A-Za-z0-9]{2,32}", text) else None
 
@@ -442,37 +450,49 @@ def enqueue(st, items: list[dict]) -> dict:
 
 
 def telegram_drop(st, data: bytes, chat: str, msg_id: int, file_uid: str, title: str) -> str:
-    """Uloží obrázek poslaný botem do New_pictures jako `tg-<náhodný>.jpg` (zapisuje se jako `.part`, přejmenuje se až po úplném
-    zápisu) a založí frontový záznam s metadaty. Jiné formáty než JPEG se převedou přes ffmpeg. `msg_id` je odpověď bota,
-    kterou po přečtení upraví na výsledek. Vrací "ok" | "dup" | "fail"; „dup“ = stejný obrázek (file_unique_id) už čeká nebo se čte."""
+    """Uloží obrázek poslaný botem do New_pictures jako `tg-<náhodný>.jpg`. Nejdřív se v jedné transakci ověří duplicita
+    a vloží frontový záznam (aby skener nikdy neviděl soubor bez záznamu); soubor se zapisuje jako `.part` a přejmenuje se až
+    po úplném zápisu. Jiné formáty než JPEG se převedou přes ffmpeg. `msg_id` je odpověď bota, kterou po přečtení upraví
+    na výsledek. Vrací "ok" | "dup" | "fail"; „dup“ = stejný obrázek (file_unique_id) už čeká nebo se čte."""
     from . import captcha_archive
     uid = str(file_uid or "").strip()
     if not uid or ":" in uid or not data:
         return "fail"
     tail = ":" + uid                                   # přesná shoda konce (LIKE by nerozlišil velikost písmen)
-    dup = st.db.query("select 1 from ocr_jobs where source_kind=? and substr(source_ref, -?)=? "
-                      "and state in ('queued','running') limit 1", (TELEGRAM, len(tail), tail))
-    if dup:
-        return "dup"
-    jpg = captcha_archive.to_jpeg(data, _ffmpeg(st))
+    jpg = captcha_archive.to_jpeg(data, _ffmpeg(st))  # pomalé: mimo transakci
     if jpg is None:
         return "fail"
+    name = f"tg-{secrets.token_hex(8)}.jpg"
+    ref = f"{chat}:{int(msg_id)}:{uid}"
+    with st.db.conn() as c:
+        c.execute("begin immediate")
+        try:
+            if c.execute("select 1 from ocr_jobs where source_kind=? and substr(source_ref, -?)=? "
+                         "and state in ('queued','running') limit 1", (TELEGRAM, len(tail), tail)).fetchone():
+                c.execute("rollback")
+                return "dup"
+            jid = c.execute("insert into ocr_jobs(source_kind, source_ref, source_key, title, state, picture, created_at) "
+                            "values(?,?,?,?, 'queued', ?, ?)",
+                            (TELEGRAM, ref, TELEGRAM, (title or "").strip()[:200], f"{NEW_DIR}/{name}", time.time())).lastrowid
+            c.execute("commit")
+        except BaseException:
+            try:
+                c.execute("rollback")
+            except Exception:  # noqa: BLE001
+                pass
+            raise
     folder = new_dir(st.data)
-    part = folder / f"tg-{secrets.token_hex(8)}.part"
-    final = part.with_suffix(".jpg")
+    part = folder / f"{name}.part"
     try:
         folder.mkdir(parents=True, exist_ok=True)
         part.write_bytes(jpg)
-        os.replace(part, final)
+        os.replace(part, folder / name)
     except OSError:
         log.exception("OCR: uložení obrázku z Telegramu do New_pictures selhalo")
         part.unlink(missing_ok=True)
+        with st.db.conn() as c:
+            c.execute("delete from ocr_jobs where id=?", (jid,))
         return "fail"
-    ref = f"{chat}:{int(msg_id)}:{uid}"
-    with st.db.conn() as c:
-        c.execute("insert into ocr_jobs(source_kind, source_ref, source_key, title, state, picture, created_at) "
-                  "values(?,?,?,?, 'queued', ?, ?)",
-                  (TELEGRAM, ref, TELEGRAM, (title or "").strip()[:200], f"{NEW_DIR}/{final.name}", time.time()))
     return "ok"
 
 
@@ -490,6 +510,8 @@ def scan_new(st) -> int | None:
             rows = st.db.query("select id, state from ocr_jobs where picture=? order by id desc limit 1", (rel,))
             if rows and rows[0]["state"] != "queued":          # zrušený nebo hotový záznam: obrázek už nikdo nečeká
                 src.unlink(missing_ok=True)
+                with st.db.conn() as c:
+                    c.execute("update ocr_jobs set picture=null where id=?", (rows[0]["id"],))
                 continue
             pdir = processed_dir(st.data)
             pdir.mkdir(parents=True, exist_ok=True)
@@ -808,6 +830,12 @@ class OcrWorker:
             _unlink_picture(self.st.data, f"{r['id']}.jpg")
             (pictures_dir(self.st.data) / f"{r['id']}.tmp.jpg").unlink(missing_ok=True)
         await asyncio.to_thread(_clean_temp, self.st.data)
+        for r in await asyncio.to_thread(db.query, "select id, picture from ocr_jobs where state='queued' and picture like ?",
+                                         (f"{NEW_DIR}/%",)):
+            if not picture_path(self.st.data, r["picture"]).is_file():      # pád uprostřed příjmu: obrázek nikdy nevznikl
+                with db.conn() as c:
+                    c.execute("update ocr_jobs set state='failed', error=?, finished_at=? where id=? and state='queued'",
+                              ("obrázek chybí", time.time(), r["id"]))
         while not stop.is_set():
             try:
                 exe = await asyncio.to_thread(ocr.binary)

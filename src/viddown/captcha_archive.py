@@ -60,8 +60,12 @@ def save_jpeg_copy(data: Path, job_id: int, image: bytes, ffmpeg: str | None = N
     name = f"{JPEG_PREFIX}{time.strftime('%Y%m%d-%H%M%S')}-{int(job_id or 0)}-{secrets.token_hex(3)}.jpg"
     path = d / name
     tmp = path.with_suffix(".tmp")
-    tmp.write_bytes(jpg)
-    os.replace(tmp, path)
+    try:
+        tmp.write_bytes(jpg)
+        os.replace(tmp, path)
+    except OSError:
+        tmp.unlink(missing_ok=True)
+        raise
     return str(path)
 
 

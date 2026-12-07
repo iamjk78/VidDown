@@ -845,7 +845,7 @@ class Runner:
             except k2s.K2SError as e:
                 log.info("úloha %s: captchu nejde získat (%s)", jid, e.kind)
                 return None, None
-            rid = captcha_archive.save(self.db, self.settings, self.data, jid, img, self._ffmpeg_path())
+            rid = await asyncio.to_thread(captcha_archive.save, self.db, self.settings, self.data, jid, img, self._ffmpeg_path())
             pend = {"ch": ch, "img": img, "fut": asyncio.get_running_loop().create_future(), "sent": False, "arch": rid}
             self.k2s_pending[jid] = pend
             self.k2s_waiters[jid] = pend["fut"]
@@ -862,14 +862,17 @@ class Runner:
         if not fut.done():
             self.db.update(jid, stage="captcha", eta=None)
             pend.setdefault("deadline", time.monotonic() + AUTO_ANSWER_SECONDS)   # od odeslání captchy: po této době se použije text z text.csv
+            pend.setdefault("sent_at", time.time())
             limit = time.monotonic() + float(s.get("k2s_captcha_minutes", 30) or 30) * 60
             while not fut.done():
                 holder.check()
                 if (not pend.get("auto") and time.monotonic() >= pend["deadline"]
                         and self.k2s_auto_tries.get(jid, 0) < AUTO_ANSWER_MAX):
-                    pend["auto"] = True                                       # jen jednou na tuto captchu
-                    text = ocrjobs.first_text(self.data)
+                    # text musí vzniknout až po odeslání této captchy (jinak by šlo o přečtení jiné captchy);
+                    # dokud žádný takový není, zkouší se to znovu při každém kole smyčky
+                    text = await asyncio.to_thread(ocrjobs.first_text, self.data, pend["sent_at"])
                     if text:
+                        pend["auto"] = True                                   # jen jednou na tuto captchu
                         self.k2s_auto_tries[jid] = self.k2s_auto_tries.get(jid, 0) + 1
                         log.info("úloha %s: captcha bez odpovědi, posílá se text z text.csv (pokus %s z %s)",
                                  jid, self.k2s_auto_tries[jid], AUTO_ANSWER_MAX)

@@ -318,13 +318,56 @@ def test_first_text_is_newest_valid_row_only(st):
     assert ocrjobs.first_text(st.data) == "Xy9z"
 
 
+def write_text_row(data, ts, text):
+    import csv
+    from viddown import ocrjobs
+    p = ocrjobs.text_csv_path(data)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    with open(p, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.writer(f, delimiter=";")
+        w.writerow(ocrjobs.TEXT_CSV_HEAD)
+        w.writerow([ts, "7", "file", "88.0", text])
+
+
+def test_stale_text_row_is_not_sent_as_captcha_answer(st, monkeypatch):
+    """Řádek z přečtení starší captchy (před jejím odesláním) se neodešle; čeká se na další přečtení nebo na člověka."""
+    from types import SimpleNamespace
+    import asyncio as _asyncio
+    from viddown import runner as runner_mod
+    from viddown.runner import Runner
+    monkeypatch.setattr(runner_mod, "AUTO_ANSWER_SECONDS", 0.01)
+    write_text_row(st.data, "2001-01-01 00:00:00", "Stare1")
+
+    async def sender(jid, image):
+        return None
+    r = Runner.__new__(Runner)
+    r.db, r.settings, r.data = st.db, st.settings, st.data
+    r.captcha_sender = sender
+    r.k2s_pending, r.k2s_waiters, r.k2s_auto_tries = {}, {}, {}
+    r.db.update = lambda *a, **k: None
+    client = SimpleNamespace(request_captcha=lambda: "CH9", captcha_image=lambda ch: JPG)
+    holder = SimpleNamespace(check=lambda: None)
+
+    async def go():
+        task = _asyncio.create_task(r._k2s_ask_captcha({"id": 8}, client, holder, {"k2s_captcha_minutes": 1}))
+        await _asyncio.sleep(0.2)
+        waiting = not task.done()
+        task.cancel()
+        try:
+            await task
+        except (_asyncio.CancelledError, Exception):
+            pass
+        return waiting, r.k2s_pending[8]["fut"].done(), r.k2s_auto_tries.get(8, 0)
+    assert asyncio.run(go()) == (True, False, 0)
+
+
 def test_captcha_without_answer_uses_first_text_csv_row_after_limit(st, monkeypatch):
     """Bez odpovědi do limitu se pošle text z prvního řádku text.csv a captcha se vrátí jako odpověď."""
     from types import SimpleNamespace
     from viddown import ocrjobs, runner as runner_mod
     from viddown.runner import Runner
     monkeypatch.setattr(runner_mod, "AUTO_ANSWER_SECONDS", 0.05)
-    ocrjobs.append_text(st.data, 7, "file", "Kod42", 88)
+    write_text_row(st.data, "2099-01-01 00:00:00", "Kod42")          # přečtení po odeslání captchy
 
     async def sender(jid, image):
         return None

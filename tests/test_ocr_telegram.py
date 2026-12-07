@@ -1,6 +1,7 @@
 """OCR přes Telegram: obrázek poslaný botovi jde do fronty OCR a bot po přečtení upraví odpověď na výsledek."""
 import asyncio
 import time
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -344,3 +345,46 @@ def test_finished_telegram_reading_sends_source_picture_with_text(env, monkeypat
     assert "Čtení trvalo 4." in data["caption"]                      # délka od přesunu do odeslání
     assert files["photo"][1] == JPEG
     assert "Sleva 50" not in edits(env.bot)[-1]                     # text už je v popisku fotky
+
+
+def test_scanner_during_intake_never_leaves_telegram_row_without_file(env):
+    """Skener spuštěný uprostřed příjmu nesmí převzít soubor bez záznamu; záznam Telegramu tak zůstane čekající a přečte se."""
+    env.bot.files = {"a": JPEG}
+    asyncio.run(env.bot.handle(photo_msg(("a", 500))))
+    rows = env.st.db.query("select id, picture from ocr_jobs")
+    assert len(rows) == 1 and rows[0]["picture"].startswith("New_pictures/")
+    assert ocrjobs.scan_new(env.st) == rows[0]["id"]                     # záznam a soubor se najdou spolu
+    assert env.st.db.query("select count(*) n from ocr_jobs")[0]["n"] == 1  # žádný záznam druhu file navíc
+    assert env.st.db.query("select picture from ocr_jobs")[0]["picture"].startswith("Processed_picture/")
+
+
+def test_failed_rename_removes_row_and_second_send_is_not_dup(env, monkeypatch):
+    env.bot.files = {"a": JPEG}
+
+    def boom(src, dst):
+        raise OSError("disk")
+    monkeypatch.setattr(ocrjobs.os, "replace", boom)
+    asyncio.run(env.bot.handle(photo_msg(("a", 500))))
+    assert env.st.db.query("select count(*) n from ocr_jobs")[0]["n"] == 0         # řádek se po chybě smaže
+    monkeypatch.undo()
+    asyncio.run(env.bot.handle(photo_msg(("a", 500))))
+    assert "už v OCR čeká" not in edits(env.bot)[-1]
+
+
+def test_startup_marks_queued_row_with_missing_new_picture_failed(env, fake_ocr):
+    with env.st.db.conn() as c:
+        jid = c.execute("insert into ocr_jobs(source_kind, source_ref, source_key, title, state, picture, created_at) "
+                        "values('telegram', '42:9:uZ', 'telegram', 'x', 'queued', 'New_pictures/tg-gone.jpg', ?)", (time.time(),)).lastrowid
+    asyncio.run(run_until(env.st, lambda: env.st.db.query("select state from ocr_jobs where id=?", (jid,))[0]["state"] == "failed"))
+    assert env.st.db.query("select error from ocr_jobs where id=?", (jid,))[0]["error"] == "obrázek chybí"
+
+
+def test_cancelled_waiting_picture_loses_path_so_retry_is_refused(env):
+    env.bot.files = {"a": JPEG}
+    asyncio.run(env.bot.handle(photo_msg(("a", 500))))                   # záznam i soubor v New_pictures
+    jid = env.st.db.query("select id from ocr_jobs")[0]["id"]
+    with env.st.db.conn() as c:
+        c.execute("update ocr_jobs set state='cancelled' where id=?", (jid,))
+    ocrjobs.scan_new(env.st)                                              # skener zrušený soubor smaže a cestu vynuluje
+    assert env.st.db.query("select picture from ocr_jobs where id=?", (jid,))[0]["picture"] is None
+    assert ocrjobs.retry(env.st, jid) is False
