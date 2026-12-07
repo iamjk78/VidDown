@@ -132,6 +132,7 @@ DEFAULTS: dict = {
     "catalog_anim": False,                  # stahovat animované náhledy (gif, webp, mp4), které web nabízí (přehrají se po najetí myší)
     "catalog_anim_pages": True,             # při zapnutých animacích hledat náhled i na stránce videa (jeden dotaz navíc na video)
     "catalog_anim_max_mb": 5,               # největší povolená velikost jedné animace (MB, 1–20)
+    "catalog_ocr": False,                   # experimentální: číst text v miniaturách katalogu (OCR přes tesseract) a hledat v něm
     "catalog_slow_browser": True,           # u webů bez podpory yt-dlp zjišťovat podrobnosti i prohlížečem (až nakonec)
     # aktualizace aplikace zevnitř (PLAN.md kap. 18)
     "app_update_repo": "iamjk78/VidDown",    # GitHub repozitář s vydáními (vlastník/název)

@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import catalog, catalogpreview, netsafe, pagelist, schedule, storyboard, thumbs
+from . import catalog, catalogpreview, netsafe, ocr, pagelist, schedule, storyboard, thumbs
 from .resolvers import ResolveError, sniffer, ytdlp
 from .util import host_key, is_rate_limited
 
@@ -800,18 +800,59 @@ class DetailWorker:
                 continue
             await _sleep(stop, 3)
 
+    def pending_ocr(self, limit: int) -> list[dict]:
+        """Miniatury, ze kterých se ještě nečetl text. Položky bez miniatury (selhala) se označí jako bez textu."""
+        with self.db.conn() as c:
+            c.execute("update catalog_items set ocr_text='', ocr_norm='' where ocr_text is null and thumb_file = ''")
+        return self.db.query("select id, thumb_file from catalog_items where ocr_text is null and thumb_file is not null and thumb_file != '' "
+                             "order by id limit ?", (limit,))
+
+    async def _ocr_one(self, row: dict, exe: str, lang: str) -> None:
+        try:
+            text = await asyncio.to_thread(ocr.recognize, self.folder() / row["thumb_file"], exe, lang, self.ffmpeg())
+        except Exception as e:  # noqa: BLE001  – jedna nečitelná miniatura nesmí zastavit smyčku; označí se jako bez textu
+            log.warning("katalog: text v miniatuře %s se nepodařilo přečíst: %s", row["id"], e)
+            text = ""
+        await asyncio.to_thread(_set_ocr, self.db, row["id"], text)
+
+    async def ocr_loop(self, stop: asyncio.Event) -> None:
+        """Čte text v miniaturách (experimentální): jen při zapnutém nastavení a s nainstalovaným tesseractem; po malých dávkách."""
+        while not stop.is_set():
+            try:
+                rows, exe, lang = [], None, None
+                if self.st.settings.get("catalog_ocr"):
+                    exe = await asyncio.to_thread(ocr.binary)
+                    lang = await asyncio.to_thread(ocr.langs, exe) if exe else None
+                if lang and self.allowed_now() and await self.folder_ready():
+                    rows = await asyncio.to_thread(self.pending_ocr, 4)
+                for r in rows:
+                    if stop.is_set():
+                        break
+                    await self._ocr_one(r, exe, lang)
+                if rows:
+                    continue
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001
+                log.exception("katalog: text v miniaturách")
+                await _sleep(stop, 5)
+                continue
+            await _sleep(stop, 5)
+
     # --- stav pro GUI -----------------------------------------------------------------------------
     def status(self) -> dict:
         r = self.db.query(
             "select sum(detail_state='pending') pending, sum(detail_state='slow') slow, sum(detail_state='done') done, sum(detail_state='failed') failed, "
             "sum(thumb_file is null and thumb_url is not null) thumbs_pending, sum(thumb_file = '') thumbs_failed, "
             "sum(anim_file is null and anim_url is not null and anim_url != '') anim_pending, sum(anim_url is null and detail_state='done') anim_scan, sum(anim_file is not null and anim_file != '') anim_have, "
-            "sum(anim_file = '') anim_failed, sum(detail_state='done' and published_at is null) no_date, sum(published_at > 0) have_date "
+            "sum(anim_file = '') anim_failed, sum(detail_state='done' and published_at is null) no_date, sum(published_at > 0) have_date, "
+            "sum(ocr_text is null and thumb_file is not null and thumb_file != '') ocr_pending, sum(ocr_text != '') ocr_have "
             "from catalog_items where state in ('new','queued')")[0]
         now = time.monotonic()
         return {"pending": r["pending"] or 0, "slow": r["slow"] or 0, "done": r["done"] or 0, "failed": r["failed"] or 0,
                 "thumbs_pending": r["thumbs_pending"] or 0, "thumbs_failed": r["thumbs_failed"] or 0,
                 "anim_pending": r["anim_pending"] or 0, "anim_scan": r["anim_scan"] or 0, "anim_have": r["anim_have"] or 0, "anim_failed": r["anim_failed"] or 0, "no_date": r["no_date"] or 0, "have_date": r["have_date"] or 0,
+                "ocr_pending": r["ocr_pending"] or 0, "ocr_have": r["ocr_have"] or 0, "ocr_available": ocr.binary() is not None,
                 "paused": self.paused(), "waiting_for_lists": self.listing_busy(), "active_hosts": sorted(self.active),
                 "limited": sorted(self.limited_hosts()),
                 "fallback_hosts": sorted(h for h, t in self.used_fallback.items() if now - t < 600),
@@ -833,6 +874,11 @@ def _store_details(db, item: dict, info: dict, expect: str, urls: list) -> int:
             (ytdlp.best_height(info), ytdlp.size_estimate(info), info.get("duration"), title, channel, urls[0] if urls else None,
              json.dumps(urls[1:1 + catalog.THUMB_ALTS_MAX]) if len(urls) > 1 else None, catalog.anim_source(info), catalog.published_ts(info),
              catalog.norm(f"{title or item['title'] or ''} {channel or item['channel'] or ''}"), time.time(), item["id"], expect)).rowcount
+
+
+def _set_ocr(db, item_id: int, text: str) -> None:
+    with db.conn() as c:
+        c.execute("update catalog_items set ocr_text=?, ocr_norm=? where id=? and ocr_text is null", (text, catalog.norm(text), item_id))
 
 
 def _set_thumb_file(db, item_id: int, name: str | None) -> None:
@@ -913,4 +959,4 @@ def refill_dates(db, source: int | None = None) -> dict:
 async def task(st, stop: asyncio.Event) -> None:
     w = getattr(st, "catalog_details", None) or DetailWorker(st)
     st.catalog_details = w
-    await asyncio.gather(w.run(stop), w.thumbs_loop(stop), w.pages_loop(stop))
+    await asyncio.gather(w.run(stop), w.thumbs_loop(stop), w.pages_loop(stop), w.ocr_loop(stop))

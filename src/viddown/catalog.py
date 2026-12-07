@@ -616,7 +616,7 @@ def _like(tok: str) -> str:
 
 
 def _where(source: int | None, q: str, res: list[str] | None, state: list[str] | None, anim: list[str] | None = None,
-           age: str = "", dur: list[str] | None = None) -> tuple[str, list]:
+           age: str = "", dur: list[str] | None = None, ocr: list[str] | None = None, ocr_on: bool = False) -> tuple[str, list]:
     """Společná část dotazů (FROM … WHERE …) pro zobrazení i výběr položek. `state` (sjednocení): new, queued, downloaded,
     rejected, gone (výchozí jsou viditelné new a queued)."""
     where, args = [], []
@@ -638,8 +638,15 @@ def _where(source: int | None, q: str, res: list[str] | None, state: list[str] |
         where.append("i.source_id=?")
         args.append(int(source))
     for tok in norm((q or "")[:MAX_QUERY_CHARS]).split()[:MAX_QUERY_TOKENS]:
-        where.append("(i.search || ' ' || coalesce(s.title_search, '')) like ? escape '\\'")
+        # text z miniatur se hledá jen při zapnutém OCR (jinak se nepoužívá ani skrytý, starý text)
+        extra = " || ' ' || coalesce(i.ocr_norm, '')" if ocr_on else ""
+        where.append(f"(i.search || ' ' || coalesce(s.title_search, ''){extra}) like ? escape '\\'")
         args.append(_like(tok))
+    want_ocr = {x for x in (ocr or []) if x in ("yes", "no")} if ocr_on else set()
+    if want_ocr == {"yes"}:                                                   # s textem / bez textu (obojí = bez filtru); nepřečtené se nepočítají
+        where.append("(i.ocr_text is not null and i.ocr_text != '')")
+    elif want_ocr == {"no"}:
+        where.append("(i.ocr_text = '')")
     want = {x for x in (anim or []) if x in ("yes", "no")}
     if want == {"yes"}:                                                       # s animací / bez animace (obojí = bez filtru)
         where.append("(i.anim_file is not null and i.anim_file != '')")
@@ -659,9 +666,9 @@ def _where(source: int | None, q: str, res: list[str] | None, state: list[str] |
 
 def query_items(db, source: int | None = None, q: str = "", res: list[str] | None = None, state: list[str] | None = None,
                 sort: str = "pos", direction: str = "asc", limit: int = 100, offset: int = 0, anim: list[str] | None = None,
-                age: str = "", dur: list[str] | None = None) -> dict:
+                age: str = "", dur: list[str] | None = None, ocr: list[str] | None = None, ocr_on: bool = False) -> dict:
     """Položky katalogu s filtry, řazením a stránkováním."""
-    sql_from, args = _where(source, q, res, state, anim, age, dur)
+    sql_from, args = _where(source, q, res, state, anim, age, dur, ocr, ocr_on)
     d = "desc" if str(direction).lower() == "desc" else "asc"
     col = SORT_COLUMNS.get(sort)
     if sort == "published":      # neznámé datum (null i 0) vždy nakonec
@@ -685,7 +692,7 @@ def _id_list(v, what: str) -> list[int]:
     return list(dict.fromkeys(v))
 
 
-def select_ids(db, spec) -> list[int]:
+def select_ids(db, spec, ocr_on: bool = False) -> list[int]:
     """Položky vybrané buď výčtem čísel (`ids`), nebo popisem filtru (`filter`: source, q, res, state, anim) s výjimkami
     (`exclude`). Hromadné akce se tak posílají jako filtr, ne jako tisíce čísel."""
     if not isinstance(spec, dict):
@@ -700,14 +707,15 @@ def select_ids(db, spec) -> list[int]:
         raise ValueError("selection needs ids or filter")
     src, q = f.get("source"), f.get("q", "")
     res, state, anim = f.get("res") or [], f.get("state") or [], f.get("anim") or []
+    ocr = f.get("ocr") or []
     if (src is not None and (isinstance(src, bool) or not isinstance(src, int))) or not isinstance(q, str) \
-            or not isinstance(res, list) or not isinstance(state, list) or not isinstance(anim, list) \
-            or not all(isinstance(x, str) for x in res + state + anim):
+            or not isinstance(res, list) or not isinstance(state, list) or not isinstance(anim, list) or not isinstance(ocr, list) \
+            or not all(isinstance(x, str) for x in res + state + anim + ocr):
         raise ValueError("invalid filter")
     dur = f.get("dur") or []
     if not isinstance(dur, list) or not all(isinstance(x, str) for x in dur):
         raise ValueError("invalid filter")
-    sql_from, args = _where(src, q, res, state, anim, f.get("age") if isinstance(f.get("age"), str) else "", dur)
+    sql_from, args = _where(src, q, res, state, anim, f.get("age") if isinstance(f.get("age"), str) else "", dur, ocr, ocr_on)
     rows = db.query(f"select i.id {sql_from} order by i.id limit ?", [*args, MAX_SELECT + 1])
     if len(rows) > MAX_SELECT:
         raise ValueError("too many items")
@@ -841,7 +849,8 @@ def item_out(r: dict) -> dict:
             "anim_kind": (("video" if r["anim_file"].endswith((".mp4", ".webm")) else "image") if r.get("anim_file") else None), "state": r["state"],
             "downloaded_before": bool(r["downloaded_before"]), "rejected_before": bool(r["rejected_before"]),
             "detail_state": r["detail_state"], "detail_error": r["detail_error"], "job_id": r["job_id"],
-            "download_error": r["detail_error"] if (r["detail_error"] or "").startswith(DL_NOTE) else None}
+            "download_error": r["detail_error"] if (r["detail_error"] or "").startswith(DL_NOTE) else None,
+            "ocr": r.get("ocr_text") or None}
 
 
 def _children(s: dict) -> list[dict]:

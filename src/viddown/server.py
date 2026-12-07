@@ -814,7 +814,7 @@ def create_app(app_state) -> FastAPI:
         if not isinstance(body, dict) or body.get("action") not in ("remove", "download"):
             raise HTTPException(400, "Neznámá akce.")
         try:
-            ids = await asyncio.to_thread(catalog.select_ids, S.db, body)
+            ids = await asyncio.to_thread(catalog.select_ids, S.db, body, bool(S.settings.get("catalog_ocr")))
         except ValueError as e:
             raise HTTPException(400, f"Neplatný výběr: {e}")
         expect = body.get("expect")
@@ -902,10 +902,11 @@ def create_app(app_state) -> FastAPI:
 
     @app.get("/api/catalog/items")
     async def catalog_items(source: int = 0, q: str = "", res: str = "", state: str = "", sort: str = "pos", dir: str = "asc",
-                            limit: int = 100, offset: int = 0, anim: str = "", age: str = "", dur: str = ""):
+                            limit: int = 100, offset: int = 0, anim: str = "", age: str = "", dur: str = "", ocr: str = ""):
         split = lambda v: [x for x in v.split(",") if x]  # noqa: E731
         source = source if source < 2 ** 62 else -1          # mimo rozsah databáze: nic nevyhovuje
-        return await asyncio.to_thread(catalog.query_items, S.db, source or None, q, split(res), split(state), sort, dir, limit, offset, split(anim), age, split(dur))
+        return await asyncio.to_thread(catalog.query_items, S.db, source or None, q, split(res), split(state), sort, dir, limit, offset, split(anim), age, split(dur),
+                                       split(ocr), bool(S.settings.get("catalog_ocr")))
 
     # --- aktualizace aplikace zevnitř -----------------------------------------------------------
     async def _app_call(fn, *a, **kw):

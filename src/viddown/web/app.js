@@ -1123,6 +1123,7 @@ const SECTIONS = () => [
     { k: 'catalog_anim', type: 'toggle', label: ['Stahovat animované náhledy', 'Download animated previews'], hint: ['Když web nabízí krátkou animaci (GIF, WebP, MP4), uloží se vedle miniatury. Zabírá víc místa než obrázek.', 'When a site offers a short animation (GIF, WebP, MP4) it is saved next to the thumbnail. Uses more space than an image.'] },
     { k: 'catalog_anim_pages', type: 'toggle', label: ['Hledat animaci i na stránce videa', 'Also look for animations on the video page'], hint: ['U videí, ke kterým yt-dlp animaci nenabídl, se jednou stáhne stránka videa a zkusí se na ní najít náhledový klip (pomalu, po jednom videu na web). Znamená jeden dotaz navíc na video.', 'For videos where yt-dlp offered no animation, the video page is fetched once and searched for a preview clip (slowly, one video per site). Costs one extra request per video.'] },
     { k: 'catalog_anim_max_mb', type: 'number', min: 1, max: 20, suffix: 'MB', label: ['Největší velikost animace', 'Largest animation size'], hint: ['Větší animace se nestáhne a zůstane statická miniatura (výchozí 5 MB).', 'A larger animation is not downloaded and the static thumbnail stays (default 5 MB).'] },
+    { k: 'catalog_ocr', type: 'toggle', label: ['Číst text v miniaturách (experimentální)', 'Read text in thumbnails (experimental)'], hint: ['Přečte text v miniaturách katalogu programem tesseract (OCR), zobrazí ho na kartě videa a podle něj jde hledat a filtrovat. Vyžaduje nainstalovaný tesseract; bez něj se nic nedělá. Přesnost je omezená (malé náhledy).', 'Reads the text in catalog thumbnails with the tesseract program (OCR), shows it on the video card and lets you search and filter by it. Requires tesseract installed; nothing happens without it. Accuracy is limited (small thumbnails).'] },
     { type: 'catdisk' },
     { k: 'catalog_gap', type: 'number', min: 1, max: 60, suffix: 's', label: ['Pauza mezi dotazy na stejný web', 'Pause between requests to the same site'], hint: ['Při zjišťování podrobností videí; nejméně 1 s, režim výkonu ji prodlužuje (Vyvážený 2×, Šetrný 4×)', 'While checking video details; at least 1 s, the performance mode lengthens it (Balanced 2×, Eco 4×)'] },
     { k: 'catalog_hour_limit', type: 'number', min: 0, max: 5000, label: ['Nejvíc dotazů na web za hodinu', 'Most requests per site per hour'], hint: ['Strop pro zjišťování podrobností a stránek, ať se zdrojový server nezahlcuje; po vyčerpání se čeká do další hodiny. 0 = bez stropu, jinak 60 až 5000.', 'Cap for checking details and pages so a source server is not flooded; after it is used up the app waits for the next hour. 0 = no cap, otherwise 60 to 5000.'] },
@@ -1369,11 +1370,11 @@ const CAT_WIDTH = { S: 180, M: 280, L: 420 };
 const CAT_LIMITS = [25, 50, 100, 200, 500];
 function catPref(k, def, allowed) { try { const v = localStorage.getItem('vd_cat_' + k); return v != null && (!allowed || allowed.map(String).includes(v)) ? v : def; } catch (e) { return def; } }
 function catSetPref(k, v) { try { localStorage.setItem('vd_cat_' + k, v); } catch (e) { /* bez úložiště */ } }
-const CAT = { q: '', source: 0, res: [], state: [], anim: [], age: '', dur: [], done: new Set(), offset: 0, sel: new Set(), selAll: null, exclude: new Set(), data: null, ov: null, sig: '', seq: 0, qt: null,
+const CAT = { q: '', source: 0, res: [], state: [], anim: [], ocr: [], age: '', dur: [], done: new Set(), offset: 0, sel: new Set(), selAll: null, exclude: new Set(), data: null, ov: null, sig: '', seq: 0, qt: null,
   sort: catPref('sort', 'pos', CAT_SORTS().map(x => x[0])), dir: catPref('dir', 'asc', ['asc', 'desc']), limit: +catPref('limit', 100, CAT_LIMITS), thumb: catPref('thumb', 'M', ['S', 'M', 'L']), showThumbs: catPref('thumbs', '1', ['0', '1']) === '1' };
 function catThumbLabel() { return `${ic('film', 13)} ${T('Miniatury', 'Thumbnails')}: ${CAT.showThumbs ? T('zap', 'on') : T('vyp', 'off')}`; }
 
-function catFilter() { return { source: CAT.source || null, q: CAT.q, res: CAT.res.slice(), state: CAT.state.slice(), anim: CAT.anim.slice(), age: CAT.age, dur: CAT.dur.slice() }; }
+function catFilter() { return { source: CAT.source || null, q: CAT.q, res: CAT.res.slice(), state: CAT.state.slice(), anim: CAT.anim.slice(), ocr: CAT.ocr.slice(), age: CAT.age, dur: CAT.dur.slice() }; }
 function catQuery() {
   const p = new URLSearchParams({ sort: CAT.sort, dir: CAT.dir, limit: CAT.limit, offset: CAT.offset });
   if (CAT.source) p.set('source', CAT.source);
@@ -1381,6 +1382,7 @@ function catQuery() {
   if (CAT.res.length) p.set('res', CAT.res.join(','));
   if (CAT.state.length) p.set('state', CAT.state.join(','));
   if (CAT.anim.length) p.set('anim', CAT.anim.join(','));
+  if (CAT.ocr.length) p.set('ocr', CAT.ocr.join(','));
   if (CAT.age) p.set('age', CAT.age);
   if (CAT.dur.length) p.set('dur', CAT.dur.join(','));
   return p.toString();
@@ -1407,6 +1409,7 @@ function renderCatalog() {
       <div class="row gap6 wrap" style="margin-top:8px"><span class="t2 fs12">${T('Rozlišení', 'Resolution')}:</span><span id="catres" class="row gap4 wrap"></span>
         <span class="t2 fs12" style="margin-left:10px">${T('Stav', 'State')}:</span><span id="catstate" class="row gap4 wrap"></span>
         <span class="t2 fs12" style="margin-left:10px">${T('Animace', 'Animation')}:</span><span id="catanimf" class="row gap4 wrap"></span>
+        ${App.settings.values.catalog_ocr ? `<span class="t2 fs12" style="margin-left:10px">${T('Text v náhledu', 'Text in thumbnail')}:</span><span id="catocrf" class="row gap4 wrap"></span>` : ''}
         <span class="t2 fs12" style="margin-left:10px">${T('Zveřejněno za poslední', 'Published in the last')}:</span><span id="catagef" class="row gap4 wrap"></span></div></div>
     <div class="card catsel" id="catsel"></div><div id="catgrid" class="catgrid"></div><div id="catpager" class="row gap8 wrap" style="justify-content:center"></div></div></div><div id="cattip" class="cattip" hidden></div>`;
   const reload = fn => { fn(); CAT.offset = 0; catClearSel(); catLoad(); };
@@ -1428,6 +1431,7 @@ function renderCatalog() {
   $('#catdur').onclick = e => { const b = e.target.closest('[data-dur]'); if (b) reload(() => { const v = b.dataset.dur, i = CAT.dur.indexOf(v); i >= 0 ? CAT.dur.splice(i, 1) : CAT.dur.push(v); }); };
   $('#catagef').onclick = e => { const b = e.target.closest('[data-age]'); if (b) reload(() => { CAT.age = CAT.age === b.dataset.age ? '' : b.dataset.age; }); };
   $('#catanimf').onclick = e => { const b = e.target.closest('[data-an]'); if (b) reload(() => { const v = b.dataset.an, i = CAT.anim.indexOf(v); i >= 0 ? CAT.anim.splice(i, 1) : CAT.anim.push(v); }); };
+  if ($('#catocrf')) $('#catocrf').onclick = e => { const b = e.target.closest('[data-ocr]'); if (b) reload(() => { const v = b.dataset.ocr, i = CAT.ocr.indexOf(v); i >= 0 ? CAT.ocr.splice(i, 1) : CAT.ocr.push(v); }); };
   $('#catstate').onclick = e => { const b = e.target.closest('[data-st]'); if (b) reload(() => { const v = b.dataset.st, i = CAT.state.indexOf(v); i >= 0 ? CAT.state.splice(i, 1) : CAT.state.push(v); }); };
   $('#catadd').onclick = openCatAdd;
   $('#cataf').onclick = async () => {
@@ -1501,6 +1505,7 @@ function catPaintTools() {
   $('#catdur').innerHTML = CAT_DURS().map(([v, l]) => `<button class="chip ${CAT.dur.includes(v) ? 'on' : ''}" data-dur="${v}">${l}</button>`).join('');
   $('#catagef').innerHTML = CAT_AGES().map(([v, l]) => `<button class="chip ${CAT.age === v ? 'on' : ''}" data-age="${v}">${l}</button>`).join('');
   $('#catanimf').innerHTML = [['yes', T('s animací', 'with animation')], ['no', T('bez animace', 'without animation')]].map(([v, l]) => `<button class="chip ${CAT.anim.includes(v) ? 'on' : ''}" data-an="${v}">${l}</button>`).join('');
+  if ($('#catocrf')) $('#catocrf').innerHTML = [['yes', T('s textem', 'with text')], ['no', T('bez textu', 'without text')]].map(([v, l]) => `<button class="chip ${CAT.ocr.includes(v) ? 'on' : ''}" data-ocr="${v}">${l}</button>`).join('');
   $('#catstate').innerHTML = CAT_STATES().map(([v, l]) => `<button class="chip ${CAT.state.includes(v) ? 'on' : ''}" data-st="${v}">${l}</button>`).join('');
   const sel = $('#catsrcsel');
   const opts = `<option value="0">${T('Všechny zdroje', 'All sources')}</option>` + (ov ? ov.sources.map(s => `<option value="${s.id}" ${CAT.source === s.id ? 'selected' : ''}>${esc(s.title || s.url)}</option>`).join('') + (ov.detached || []).map(s => `<option value="${s.id}" ${CAT.source === s.id ? 'selected' : ''}>${esc(s.title)} (${T('odebraný zdroj', 'removed source')})</option>`).join('') : '');
@@ -1556,6 +1561,9 @@ function catPaintSources() {
   else if (d.waiting_for_lists) bits.push(`<span class="t2">${T('Nejdřív se dokončí seznamy všech zdrojů…', 'Finishing the lists of all sources first…')}</span>`);
   if (d.slow) bits.push(`<span class="t2" title="${T('Weby, které yt-dlp nezná: podrobnosti se zjišťují prohlížečem až po rychlé práci, po jednom videu.', 'Sites yt-dlp does not know: details are checked with the browser after the fast work, one video at a time.')}">${T('Pomalé (prohlížečem)', 'Slow (browser)')}: ${T('čeká', 'waiting')} ${d.slow}</span>`);
   if (d.pending || d.done || d.failed) bits.push(`<span class="t2">${T('Podrobnosti', 'Details')}: ${T('hotovo', 'done')} ${d.done} · ${T('čeká', 'waiting')} ${d.pending}${d.failed ? ` · ${T('chyb', 'failed')} ${d.failed}` : ''}</span>`);
+  if (App.settings.values.catalog_ocr && (d.ocr_pending || d.ocr_have || !d.ocr_available)) bits.push(d.ocr_available
+    ? `<span class="t2" title="${T('Text v miniaturách se čte programem tesseract (experimentální)', 'Text in thumbnails is read with tesseract (experimental)')}">${T('Text v náhledech', 'Text in thumbnails')}: ${T('přečteno', 'read')} ${d.ocr_have}${d.ocr_pending ? ` · ${T('čeká', 'waiting')} ${d.ocr_pending}` : ''}</span>`
+    : `<span class="badge b-warn" title="${T('Nastavení je zapnuté, ale v počítači není program tesseract. Nainstalujte ho (např. brew install tesseract tesseract-lang) a restartujte VidDown.', 'The setting is on, but the tesseract program is not installed. Install it (e.g. brew install tesseract tesseract-lang) and restart VidDown.')}">${T('Text v náhledech: chybí tesseract', 'Text in thumbnails: tesseract missing')}</span>`);
   if (App.settings.values.catalog_anim && (d.anim_pending || d.anim_have || d.anim_failed || d.anim_scan)) bits.push(`<span class="t2" title="${T('Animace, které web nabízí; stahují se po miniaturách', 'Animations the site offers; downloaded after the thumbnails')}">${T('Animace', 'Animations')}: ${T('staženo', 'downloaded')} ${d.anim_have}${d.anim_pending ? ` · ${T('čeká', 'waiting')} ${d.anim_pending}` : ''}${d.anim_scan && App.settings.values.catalog_anim_pages ? ` · ${T('hledám na stránkách videí', 'searching video pages')} ${d.anim_scan}` : ''}${d.anim_failed ? ` · ${T('nad limit nebo nedostupné', 'over the limit or unavailable')} ${d.anim_failed}` : ''}</span>`);
   if (d.thumbs_pending) bits.push(`<span class="t2">${T('Miniatury', 'Thumbnails')}: ${T('čeká', 'waiting')} ${d.thumbs_pending}</span>`);
   (d.limited || []).forEach(h => bits.push(`<span class="badge b-warn" title="${T('Dosažen hodinový strop dotazů na tento web (Nastavení › Katalog); pokračuje se v další hodině.', 'The hourly request cap for this site was reached (Settings › Catalog); work continues in the next hour.')}">${esc(h)}: ${T('strop dotazů', 'request cap')}</span>`));
@@ -1648,6 +1656,7 @@ function catCard(item) {
     <div class="vt"><a href="${esc(safeHref(it.url))}" target="_blank" rel="noopener" title="${esc(it.title || it.url)}">${esc(it.title || it.url)}</a></div>
     <div class="vm ell" title="${esc(it.source_title || '')}">${esc(it.source_title || '')}${it.channel && it.channel !== it.source_title ? ' · ' + esc(it.channel) : ''}</div>
     <div class="vm2"><span>${meta}</span>${it.published ? `<span class="t2" title="${T('Datum zveřejnění videa', 'Video publication date')}">${fmtPub(it.published)}</span>` : ''}${badges}</div>
+    ${App.settings.values.catalog_ocr && it.ocr ? `<details class="vocr"><summary>${T('Text z náhledu', 'Text from the thumbnail')}</summary><div>${esc(it.ocr)}</div></details>` : ''}
     <div class="vact"><a class="btn sm ib" href="${esc(safeHref(it.url))}" target="_blank" rel="noopener noreferrer" data-cact="open" title="${T('Otevřít stránku videa na webu', 'Open the video page on the site')}">${ic('external', 14)}</a>
       <button class="btn sm ib" data-cact="copy" data-url="${esc(it.url)}" title="${T('Zkopírovat adresu stránky videa', 'Copy the video page address')}">${ic('copy', 14)}</button>
       <button class="btn sm primary" data-cact="download" data-id="${it.id}" data-dl="${it.downloaded_before ? 1 : 0}" ${it.state === 'new' ? '' : 'disabled'}>${ic('download', 13)} ${T('Stáhnout', 'Download')}</button>
@@ -1780,7 +1789,7 @@ function catGridClick(e) {
    vybere karty pod obdélníkem: bez klávesy dělá nový výběr, s Ctrl/Cmd jen přidá. Na dotyku tažení není (posouvá se stránka). */
 const catModKey = e => e.ctrlKey || e.metaKey;
 const IS_MAC = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '');   // Ctrl+klik na macOS vyvolá kontextovou nabídku; na Windows je to výběr
-const catInteractive = t => !!(t.closest && t.closest('a, button, input, label, select'));
+const catInteractive = t => !!(t.closest && t.closest('a, button, input, label, select, summary'));
 function catSetOne(id, on) {
   if (CAT.selAll) { on ? CAT.exclude.delete(id) : CAT.exclude.add(id); } else { on ? CAT.sel.add(id) : CAT.sel.delete(id); }
   const card = $(`[data-cid="${id}"]`); if (!card) return;

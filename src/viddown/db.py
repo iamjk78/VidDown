@@ -213,6 +213,11 @@ CATALOG_CHOOSE_V11 = """
 alter table catalog_sources add column children text;       -- zdroj je seznam playlistů: JSON [{url, title, id}] k výběru (stav 'choose')
 """
 
+CATALOG_OCR_V12 = """
+alter table catalog_items add column ocr_text text;     -- text přečtený v miniatuře (OCR, experimentální); null = čeká, '' = žádný text nebo nepodařilo se
+alter table catalog_items add column ocr_norm text;     -- týž text normalizovaný pro hledání (bez diakritiky, malá písmena)
+"""
+
 MIGRATIONS: list[tuple[int, object]] = [
     (1, SCHEMA),   # základní schéma (VidDown 0.1.0)
     (2, SUBSCRIPTIONS_V2),   # odběry
@@ -225,6 +230,7 @@ MIGRATIONS: list[tuple[int, object]] = [
     (9, CATALOG_ANIM_V9),    # katalog: animované náhledy
     (10, CATALOG_DATE_V10),  # katalog: datum zveřejnění videí, volba u vyřízeného zdroje
     (11, CATALOG_CHOOSE_V11),  # katalog: zdroj se seznamem playlistů
+    (12, CATALOG_OCR_V12),     # katalog: text v miniaturách (OCR)
 ]
 
 

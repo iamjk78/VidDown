@@ -12,7 +12,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     PGID=1000
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ffmpeg tzdata ca-certificates util-linux passwd libatomic1 \
+ && apt-get install -y --no-install-recommends ffmpeg tesseract-ocr tesseract-ocr-ces tzdata ca-certificates util-linux passwd libatomic1 \
  && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
