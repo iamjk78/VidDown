@@ -254,6 +254,8 @@
         <input class="input sm" type="number" min="2" max="5" id="ocrhits" value="${+v.ocr_rule_hits || 2}" style="width:90px"></div>
       <div class="row gap12 wrap"><div class="grow"><h3>${T('Přijímat obrázky z Telegramu', 'Accept pictures from Telegram')}</h3><div class="t2 fs12">${T('Obrázek poslaný botovi se zařadí do fronty OCR.', 'A picture sent to the bot is added to the OCR queue.')}</div></div>
         <button class="toggle ${v.ocr_telegram !== false ? 'on' : ''}" id="ocrtg" aria-label="telegram"></button></div>
+      <div class="row gap12 wrap"><div class="grow"><h3>${T('Soubor přečtených textů', 'Read texts file')}</h3><div class="t2 fs12">${T('Každý přečtený text se přidá nahoru do souboru Processed_picture/text.csv (nejnovější první). Vymazání nechá soubor prázdný.', 'Each read text is added to the top of Processed_picture/text.csv (newest first). Clearing leaves the file empty.')}</div></div>
+        <button class="btn sm danger" id="ocrclr">${T('Vymazat text.csv', 'Clear text.csv')}</button></div>
       <div class="row gap12 wrap"><div class="grow"><h3>${T('Poslat přečtený text do Telegramu', 'Send the read text to Telegram')}</h3><div class="t2 fs12">${T('Bot po přečtení upraví svou odpověď na přečtený text a jistotu. Vypnuto: jen oznámí, že je výsledek v historii.', 'After reading, the bot edits its reply to show the text and confidence. Off: it only says the result is in the history.')}</div></div>
         <button class="toggle ${v.ocr_telegram_reply !== false ? 'on' : ''}" id="ocrtgr" aria-label="telegram reply"></button></div>
     </div>`;
@@ -271,6 +273,11 @@
     $('#ocrvar', host).onclick = () => save('ocr_variants', !(((App.settings.values || {}).ocr_variants) !== false));
     $('#ocrtg', host).onclick = () => save('ocr_telegram', !(((App.settings.values || {}).ocr_telegram) !== false));
     $('#ocrtgr', host).onclick = () => save('ocr_telegram_reply', !(((App.settings.values || {}).ocr_telegram_reply) !== false));
+    $('#ocrclr', host).onclick = async () => {
+      if (!confirm(T('Vymazat všechny přečtené texty v text.csv? Soubor zůstane prázdný a nedá se obnovit.', 'Clear all read texts in text.csv? The file stays empty and cannot be restored.'))) return;
+      const r = await act(() => api('/api/ocr/text-csv', { method: 'DELETE' }), T('Vymazáno', 'Cleared'));
+      if (r) toast(T('text.csv je prázdný.', 'text.csv is empty.'));
+    };
   }
 
   /* ------------------------------------------------------------ vstupy pro app.js */

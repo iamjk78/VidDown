@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import csv
 import logging
 import os
 import re
@@ -70,6 +71,51 @@ def new_dir(data: Path) -> Path:
 
 def processed_dir(data: Path) -> Path:
     return Path(data) / "ocr" / PROCESSED_DIR
+
+
+TEXT_CSV = "text.csv"                             # přečtené texty: nejnovější řádek je nahoře
+TEXT_CSV_HEAD = ["cas", "id", "zdroj", "jistota", "text"]
+TEXT_CSV_DELIM = ";"                              # ; i pro české Excel
+_TEXT_LOCK = threading.Lock()
+
+
+def text_csv_path(data: Path) -> Path:
+    return processed_dir(data) / TEXT_CSV
+
+
+def _read_text_rows(path: Path) -> list[list[str]]:
+    if not path.is_file() or path.stat().st_size == 0:
+        return []
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        return [r for r in csv.reader(f, delimiter=TEXT_CSV_DELIM)]
+
+
+def append_text(data: Path, job_id: int, source: str, text: str, confidence: float | None) -> None:
+    """Přidá přečtený text na začátek text.csv (pod hlavičku); starší řádky se posunou dolů."""
+    path = text_csv_path(data)
+    with _TEXT_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        rows = _read_text_rows(path)
+        body = rows[1:] if rows and rows[0] == TEXT_CSV_HEAD else rows
+        new = [time.strftime("%Y-%m-%d %H:%M:%S"), str(job_id), source,
+               "" if confidence is None else f"{float(confidence):.1f}", text]
+        tmp = path.with_suffix(".csv.tmp")
+        with open(tmp, "w", encoding="utf-8-sig", newline="") as f:
+            w = csv.writer(f, delimiter=TEXT_CSV_DELIM)
+            w.writerow(TEXT_CSV_HEAD)
+            w.writerow(new)
+            w.writerows(body)
+        os.replace(tmp, path)
+
+
+def clear_text_csv(data: Path) -> bool:
+    """Vymaže obsah text.csv (soubor zůstane prázdný). Vrací True, když soubor existoval."""
+    path = text_csv_path(data)
+    with _TEXT_LOCK:
+        if not path.is_file():
+            return False
+        path.write_bytes(b"")
+        return True
 
 
 def picture_ok(name: str | None) -> bool:
@@ -700,6 +746,10 @@ class OcrWorker:
         except Exception:  # noqa: BLE001 - učení nesmí shodit hotové čtení
             log.exception("OCR: zápis profilu variant")
         st.db.kv_set("ocr_text", text)
+        try:
+            append_text(st.data, job["id"], job["source_kind"] or "", text, best.confidence)
+        except Exception:  # noqa: BLE001 - zápis do CSV nesmí zahodit hotové čtení
+            log.exception("OCR: zápis do text.csv")
         return True
 
     async def _one(self, job: dict, exe: str, lang: str) -> None:

@@ -161,6 +161,11 @@ def register(app, S) -> None:
                 ocrjobs.notify(S, row, "cancelled")
         return {"deleted": n}
 
+    @app.delete("/api/ocr/text-csv")
+    async def ocr_text_csv_clear():
+        """Vymaže obsah Processed_picture/text.csv (soubor zůstane prázdný) → {cleared}."""
+        return {"cleared": await asyncio.to_thread(ocrjobs.clear_text_csv, S.data)}
+
     # --- opravy a učení -------------------------------------------------------------------------
     @app.post("/api/ocr/jobs/{job_id}/correction")
     async def ocr_correction(job_id: int, req: Request):
