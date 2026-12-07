@@ -9,8 +9,6 @@ import asyncio
 import json
 import re
 import logging
-import os
-import tempfile
 import time
 from pathlib import Path
 
@@ -368,38 +366,32 @@ class TelegramBot:
             return
         if res is None:
             return
-        if res["result"] == "ok":
-            await self.edit(chat, mid, t(L, "ocr_queued", id=res["id"], pos=res["position"] or 1))
-        elif res["result"] == "dup":
+        if res == "ok":
+            await self.edit(chat, mid, t(L, "ocr_received"))         # záznam vznikne až skenerem; výsledek přijde později
+        elif res == "dup":
             await self.edit(chat, mid, t(L, "ocr_dup"))
         else:
             await self.edit(chat, mid, t(L, "ocr_failed", err=t(L, "ocr_bad_image")))
 
-    async def _ocr_store(self, msg: dict, chat: str, mid: int, img: dict, st) -> dict | None:
-        """Stáhne obrázek do dočasného souboru a zařadí ho. None = stažení selhalo (odpověď už je upravená)."""
+    async def _ocr_store(self, msg: dict, chat: str, mid: int, img: dict, st) -> str | None:
+        """Stáhne obrázek a uloží ho do New_pictures (skener ho pak přesune a zařadí). Vrací "ok" | "dup" | "fail",
+        None = stažení selhalo (odpověď už je upravená)."""
         from . import ocrjobs
         L = self.lang()
-        tmpdir = ocrjobs.pictures_dir(st.data)
-        tmpdir.mkdir(parents=True, exist_ok=True)
-        fd, name = tempfile.mkstemp(prefix="tg-", suffix=".img", dir=tmpdir)
-        tmp = Path(name)
         try:
-            os.close(fd)
-            try:
-                info = await self.call("getFile", file_id=img["file_id"])
-                if int(info.get("file_size") or 0) > OCR_MAX_BYTES or not info.get("file_path"):
-                    raise RuntimeError(t(L, "ocr_too_big"))
-                r = await self._client.get(FILE_API.format(token=self._token, path=info["file_path"]), timeout=60)
-                if r.status_code != 200 or not r.content or len(r.content) > OCR_MAX_BYTES:
-                    raise RuntimeError(f"HTTP {r.status_code}")
-                await asyncio.to_thread(tmp.write_bytes, r.content)
-            except Exception as e:  # noqa: BLE001
-                log.warning("OCR obrázek z Telegramu: %s", e)
-                await self.edit(chat, mid, t(L, "ocr_failed", err=str(e)[:200]))
-                return None
-            return await asyncio.to_thread(ocrjobs.add_telegram, st, tmp, chat, mid, img.get("file_unique_id") or "", self._ocr_title(msg))
-        finally:
-            tmp.unlink(missing_ok=True)
+            info = await self.call("getFile", file_id=img["file_id"])
+            if int(info.get("file_size") or 0) > OCR_MAX_BYTES or not info.get("file_path"):
+                raise RuntimeError(t(L, "ocr_too_big"))
+            ext = Path(str(info["file_path"])).suffix.lower() or ".img"
+            r = await self._client.get(FILE_API.format(token=self._token, path=info["file_path"]), timeout=60)
+            if r.status_code != 200 or not r.content or len(r.content) > OCR_MAX_BYTES:
+                raise RuntimeError(f"HTTP {r.status_code}")
+        except Exception as e:  # noqa: BLE001
+            log.warning("OCR obrázek z Telegramu: %s", e)
+            await self.edit(chat, mid, t(L, "ocr_failed", err=str(e)[:200]))
+            return None
+        return await asyncio.to_thread(ocrjobs.telegram_drop, st, r.content, ext, chat, mid,
+                                       img.get("file_unique_id") or "", self._ocr_title(msg))
 
     async def on_ocr_finished(self, row: dict) -> None:
         """Volá worker OCR po dokončení záznamu z Telegramu: odpověď bota se upraví na přečtený text (nebo chybu)."""

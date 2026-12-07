@@ -57,23 +57,23 @@ def edits(b):
 
 def test_photo_goes_to_ocr_queue_with_largest_size(env):
     env.bot.files = {"small": JPEG, "big": JPEG}
-    asyncio.run(env.bot.handle(photo_msg(("small", 90), ("big", 1280), caption="Účtenka z obchodu")))
+    asyncio.run(env.bot.handle(photo_msg(("small", 90), ("big", 1280), caption="Účtenka z obchodu"))); ocrjobs.scan_new(env.st)
     rows = env.st.db.query("select * from ocr_jobs")
     assert len(rows) == 1
     r = rows[0]
     assert r["source_kind"] == "telegram" and r["state"] == "queued" and r["title"] == "Účtenka z obchodu"
     reply_id = 101                                                             # první volání API je odpověď bota
     assert r["source_ref"] == f"42:{reply_id}:ubig" and r["source_key"] == "telegram"
-    assert (ocrjobs.pictures_dir(env.st.data) / r["picture"]).is_file()
+    assert ocrjobs.picture_path(env.st.data, r["picture"]).is_file()
     assert any(m == "getFile" and p["file_id"] == "big" for m, p in env.bot.sent)
-    assert "Přidáno do OCR" in edits(env.bot)[-1] and "pořadí ve frontě: 1" in edits(env.bot)[-1]
-    assert not list(ocrjobs.pictures_dir(env.st.data).glob("tg-*"))          # dočasný soubor se uklidil
+    assert "přijat do OCR" in edits(env.bot)[-1]
+    assert not list(ocrjobs.new_dir(env.st.data).glob("*"))                    # New_pictures je po převzetí prázdná
     assert env.st.db.queue() == []                                             # nic se nestahuje
 
 
 def test_title_without_caption_is_date(env):
     env.bot.files = {"a": JPEG}
-    asyncio.run(env.bot.handle(photo_msg(("a", 500))))
+    asyncio.run(env.bot.handle(photo_msg(("a", 500)))); ocrjobs.scan_new(env.st)
     assert env.st.db.query("select title from ocr_jobs")[0]["title"].startswith("Telegram ")
 
 
@@ -81,18 +81,18 @@ def test_image_document_is_accepted_other_documents_are_not(env):
     env.bot.files = {"d": JPEG}
     doc = {"update_id": 1, "message": {"message_id": 8, "chat": {"id": 42, "type": "private"},
                                        "document": {"file_id": "d", "file_unique_id": "ud", "mime_type": "image/jpeg", "file_size": 300}}}
-    asyncio.run(env.bot.handle(doc))
+    asyncio.run(env.bot.handle(doc)); ocrjobs.scan_new(env.st)
     assert env.st.db.query("select count(*) n from ocr_jobs")[0]["n"] == 1
     pdf = {"update_id": 2, "message": {"message_id": 9, "chat": {"id": 42, "type": "private"},
                                        "document": {"file_id": "p", "file_unique_id": "up", "mime_type": "application/pdf"}}}
-    asyncio.run(env.bot.handle(pdf))
+    asyncio.run(env.bot.handle(pdf)); ocrjobs.scan_new(env.st)
     assert env.st.db.query("select count(*) n from ocr_jobs")[0]["n"] == 1
 
 
 def test_same_picture_twice_is_not_queued_again(env):
     env.bot.files = {"a": JPEG}
-    asyncio.run(env.bot.handle(photo_msg(("a", 500))))
-    asyncio.run(env.bot.handle(photo_msg(("a", 500))))
+    asyncio.run(env.bot.handle(photo_msg(("a", 500)))); ocrjobs.scan_new(env.st)
+    asyncio.run(env.bot.handle(photo_msg(("a", 500)))); ocrjobs.scan_new(env.st)
     assert env.st.db.query("select count(*) n from ocr_jobs")[0]["n"] == 1
     assert "už v OCR čeká" in edits(env.bot)[-1]
 
@@ -100,7 +100,7 @@ def test_same_picture_twice_is_not_queued_again(env):
 def test_switched_off_replies_and_queues_nothing(env):
     env.st.settings.update({"ocr_telegram": False})
     env.bot.files = {"a": JPEG}
-    asyncio.run(env.bot.handle(photo_msg(("a", 500))))
+    asyncio.run(env.bot.handle(photo_msg(("a", 500)))); ocrjobs.scan_new(env.st)
     assert env.st.db.query("select count(*) n from ocr_jobs")[0]["n"] == 0
     assert "vypnuté" in env.bot.sent[-1][1]["text"]
 
@@ -108,20 +108,20 @@ def test_switched_off_replies_and_queues_nothing(env):
 def test_too_big_picture_is_refused(env):
     m = photo_msg(("a", 500))
     m["message"]["photo"][0]["file_size"] = 25 * 1024 * 1024
-    asyncio.run(env.bot.handle(m))
+    asyncio.run(env.bot.handle(m)); ocrjobs.scan_new(env.st)
     assert env.st.db.query("select count(*) n from ocr_jobs")[0]["n"] == 0
     assert "20 MB" in env.bot.sent[-1][1]["text"]
 
 
 def test_foreign_chat_picture_is_ignored(env):
     env.bot.files = {"a": JPEG}
-    asyncio.run(env.bot.handle(photo_msg(("a", 500), chat=999)))
+    asyncio.run(env.bot.handle(photo_msg(("a", 500), chat=999))); ocrjobs.scan_new(env.st)
     assert env.st.db.query("select count(*) n from ocr_jobs")[0]["n"] == 0
 
 
 def test_caption_link_is_downloaded_too(env):
     env.bot.files = {"a": JPEG}
-    asyncio.run(env.bot.handle(photo_msg(("a", 500), caption="tohle https://youtu.be/abc")))
+    asyncio.run(env.bot.handle(photo_msg(("a", 500), caption="tohle https://youtu.be/abc"))); ocrjobs.scan_new(env.st)
     assert env.st.db.query("select title from ocr_jobs")[0]["title"] == "tohle"
     assert [j["url"] for j in env.st.db.queue()] == ["https://youtu.be/abc"]
 
@@ -133,6 +133,7 @@ def test_short_caption_is_not_a_captcha_answer(env):
         fut = asyncio.get_running_loop().create_future()
         env.bot.runner.k2s_waiters[5] = fut
         await env.bot.handle(photo_msg(("a", 500), caption="AB12"))
+        ocrjobs.scan_new(env.st)
         return fut.done()
     assert asyncio.run(go()) is False
     assert env.st.db.query("select count(*) n from ocr_jobs")[0]["n"] == 1
@@ -168,7 +169,7 @@ def test_finished_reply_variants(env):
 
 def test_worker_notifies_bot_after_reading(env, fake_ocr):
     env.bot.files = {"a": JPEG}
-    asyncio.run(env.bot.handle(photo_msg(("a", 500))))
+    asyncio.run(env.bot.handle(photo_msg(("a", 500)))); ocrjobs.scan_new(env.st)
     asyncio.run(run_until(env.st, lambda: any("Přečteno" in x for x in edits(env.bot))))
     text = edits(env.bot)[-1]
     assert "Přečteno" in text and "Sleva 50" in text
@@ -193,8 +194,8 @@ def test_cancel_and_delete_of_waiting_picture_are_reported(env):
     from fastapi.testclient import TestClient
     from viddown import server_ocr
     env.bot.files = {"a": JPEG, "b": JPEG}
-    asyncio.run(env.bot.handle(photo_msg(("a", 500))))
-    asyncio.run(env.bot.handle(photo_msg(("b", 500))))
+    asyncio.run(env.bot.handle(photo_msg(("a", 500)))); ocrjobs.scan_new(env.st)
+    asyncio.run(env.bot.handle(photo_msg(("b", 500)))); ocrjobs.scan_new(env.st)
     ids = [r["id"] for r in env.st.db.query("select id from ocr_jobs order by id")]
     app = FastAPI()
     server_ocr.register(app, env.st)
@@ -238,37 +239,67 @@ def test_store_failure_edits_reply_and_caption_link_still_queued(env, monkeypatc
 
     def boom(*a, **k):
         raise OSError("disk plný")
-    monkeypatch.setattr(ocrjobs, "add_telegram", boom)
-    asyncio.run(env.bot.handle(photo_msg(("a", 500), caption="https://youtu.be/abc")))
+    monkeypatch.setattr(ocrjobs, "telegram_drop", boom)
+    asyncio.run(env.bot.handle(photo_msg(("a", 500), caption="https://youtu.be/abc"))); ocrjobs.scan_new(env.st)
     assert "disk plný" in edits(env.bot)[0]
     assert [j["url"] for j in env.st.db.queue()] == ["https://youtu.be/abc"]
-    assert not list(ocrjobs.pictures_dir(env.st.data).glob("tg-*"))
+    assert not list(ocrjobs.new_dir(env.st.data).glob("*.part"))
 
 
 def test_off_with_link_in_caption_only_downloads(env):
     env.st.settings.update({"ocr_telegram": False})
-    asyncio.run(env.bot.handle(photo_msg(("a", 500), caption="https://youtu.be/abc")))
+    asyncio.run(env.bot.handle(photo_msg(("a", 500), caption="https://youtu.be/abc"))); ocrjobs.scan_new(env.st)
     assert not any("vypnuté" in (p.get("text") or "") for m, p in env.bot.sent)
     assert [j["url"] for j in env.st.db.queue()] == ["https://youtu.be/abc"]
 
 
 def test_duplicate_check_is_case_sensitive(env):
     env.bot.files = {"a": JPEG, "A": JPEG}
-    asyncio.run(env.bot.handle(photo_msg(("a", 500))))
-    asyncio.run(env.bot.handle(photo_msg(("A", 500))))
+    asyncio.run(env.bot.handle(photo_msg(("a", 500)))); ocrjobs.scan_new(env.st)
+    asyncio.run(env.bot.handle(photo_msg(("A", 500)))); ocrjobs.scan_new(env.st)
     assert env.st.db.query("select count(*) n from ocr_jobs")[0]["n"] == 2
 
 
 def test_worker_start_removes_stale_temp_files(env, fake_ocr):
     import os
     import time
-    d = ocrjobs.pictures_dir(env.st.data)
+    d = ocrjobs.new_dir(env.st.data)
     d.mkdir(parents=True, exist_ok=True)
-    old, new = d / "tg-old.img", d / "tg-new.img"
-    for f in (old, new, d / "sub-1.dl"):
+    pics = ocrjobs.pictures_dir(env.st.data)
+    pics.mkdir(parents=True, exist_ok=True)
+    old, new = d / "old.part", d / "new.part"
+    for f in (old, new, pics / "sub-1.dl"):
         f.write_bytes(b"x")
     past = time.time() - 3600
     os.utime(old, (past, past))
-    os.utime(d / "sub-1.dl", (past, past))
+    os.utime(pics / "sub-1.dl", (past, past))
     asyncio.run(run_until(env.st, lambda: not old.exists(), timeout=1))
-    assert not old.exists() and not (d / "sub-1.dl").exists() and new.exists()
+    assert not old.exists() and not (pics / "sub-1.dl").exists() and new.exists()
+
+
+def test_scanner_moves_picture_to_processed_and_worker_clears_current_picture(env, fake_ocr):
+    env.bot.files = {"a": JPEG}
+    asyncio.run(env.bot.handle(photo_msg(("a", 500), caption="Účet")))
+    assert len(list(ocrjobs.new_dir(env.st.data).glob("*.json"))) == 1
+    jid = ocrjobs.scan_new(env.st)
+    row = env.st.db.query("select * from ocr_jobs where id=?", (jid,))[0]
+    assert row["state"] == "queued" and row["picture"].startswith("Processed_picture/")
+    assert ocrjobs.picture_path(env.st.data, row["picture"]).read_bytes() == JPEG
+    assert list(ocrjobs.new_dir(env.st.data).iterdir()) == []                     # New_pictures je prázdná
+    assert ocrjobs.scan_new(env.st) is None                                       # nic dalšího nečeká
+    seen = []
+    worker_ref = {}
+    orig = ocrjobs.OcrWorker._read
+
+    def spy(self, job, exe, lang):
+        worker_ref["w"] = self
+        res = orig(self, job, exe, lang)                 # _read nastaví current_picture; měří se až po něm
+        seen.append(self.current_picture)
+        return res
+    ocrjobs.OcrWorker._read = spy
+    try:
+        asyncio.run(run_until(env.st, lambda: env.st.db.query("select state from ocr_jobs where id=?", (jid,))[0]["state"] == "done"))
+    finally:
+        ocrjobs.OcrWorker._read = orig
+    assert seen and seen[0] == ocrjobs.picture_path(env.st.data, row["picture"])  # OCR dostal cestu z proměnné
+    assert worker_ref["w"].current_picture is None                                 # po přečtení prázdná

@@ -237,10 +237,11 @@ def register(app, S) -> None:
             raise HTTPException(404, "Obrázek není.")
         row = await asyncio.to_thread(_row, job_id)
         name = row["picture"] if row else None
-        if not name or not PICTURE_NAME.fullmatch(name):
+        if not ocrjobs.picture_ok(name):
             raise HTTPException(404, "Obrázek není.")
-        p = ocrjobs.pictures_dir(S.data) / name
+        p = ocrjobs.picture_path(S.data, name)
         if not await asyncio.to_thread(p.is_file):
             raise HTTPException(404, "Obrázek není.")
         cache = "private, max-age=86400" if v is not None else "no-cache"
-        return FileResponse(p, media_type="image/jpeg", headers={"Cache-Control": cache})
+        media = "image/png" if p.suffix.lower() == ".png" else "image/jpeg"
+        return FileResponse(p, media_type=media, headers={"Cache-Control": cache})
