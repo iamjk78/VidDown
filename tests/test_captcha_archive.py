@@ -306,3 +306,68 @@ def test_prune_removes_old_copies_in_processed_picture_and_clears_ocr_picture(st
     captcha_archive.prune(st.db, st.settings, st.data)
     assert not moved.exists()
     assert st.db.query("select picture from ocr_jobs where id=?", (jid,))[0]["picture"] is None
+
+
+def test_first_text_is_newest_valid_row_only(st):
+    from viddown import ocrjobs
+    assert ocrjobs.first_text(st.data) is None
+    ocrjobs.append_text(st.data, 1, "file", "Ab12", 90)
+    ocrjobs.append_text(st.data, 2, "file", "not valid!", 80)
+    assert ocrjobs.first_text(st.data) is None                       # nejnovější není platný kód
+    ocrjobs.append_text(st.data, 3, "file", "Xy9z", 80)
+    assert ocrjobs.first_text(st.data) == "Xy9z"
+
+
+def test_captcha_without_answer_uses_first_text_csv_row_after_limit(st, monkeypatch):
+    """Bez odpovědi do limitu se pošle text z prvního řádku text.csv a captcha se vrátí jako odpověď."""
+    from types import SimpleNamespace
+    from viddown import ocrjobs, runner as runner_mod
+    from viddown.runner import Runner
+    monkeypatch.setattr(runner_mod, "AUTO_ANSWER_SECONDS", 0.05)
+    ocrjobs.append_text(st.data, 7, "file", "Kod42", 88)
+
+    async def sender(jid, image):
+        return None
+    r = Runner.__new__(Runner)
+    r.db, r.settings, r.data = st.db, st.settings, st.data
+    r.captcha_sender = sender
+    r.k2s_pending, r.k2s_waiters, r.k2s_auto_tries = {}, {}, {}
+    r.db.update = lambda *a, **k: None
+    client = SimpleNamespace(request_captcha=lambda: "CH9", captcha_image=lambda ch: JPG)
+    holder = SimpleNamespace(check=lambda: None)
+
+    async def go():
+        return await asyncio.wait_for(r._k2s_ask_captcha({"id": 3}, client, holder, {"k2s_captcha_minutes": 1}), 5)
+    assert asyncio.run(go()) == ("CH9", "Kod42")
+
+
+def test_auto_answer_stops_after_five_tries_and_waits_for_manual(st, monkeypatch):
+    """Po 5 automatických pokusech u jednoho souboru se už nic neposílá a čeká se na ruční odpověď."""
+    import asyncio as _asyncio
+    from types import SimpleNamespace
+    from viddown import ocrjobs, runner as runner_mod
+    from viddown.runner import Runner
+    monkeypatch.setattr(runner_mod, "AUTO_ANSWER_SECONDS", 0.01)
+    ocrjobs.append_text(st.data, 7, "file", "Kod42", 88)
+
+    async def sender(jid, image):
+        return None
+    r = Runner.__new__(Runner)
+    r.db, r.settings, r.data = st.db, st.settings, st.data
+    r.captcha_sender = sender
+    r.k2s_pending, r.k2s_waiters, r.k2s_auto_tries = {}, {}, {5: runner_mod.AUTO_ANSWER_MAX}
+    r.db.update = lambda *a, **k: None
+    client = SimpleNamespace(request_captcha=lambda: "CH9", captcha_image=lambda ch: JPG)
+    holder = SimpleNamespace(check=lambda: None)
+
+    async def go():
+        task = _asyncio.create_task(r._k2s_ask_captcha({"id": 5}, client, holder, {"k2s_captcha_minutes": 1}))
+        await _asyncio.sleep(0.2)
+        waiting = not task.done()
+        task.cancel()
+        try:
+            await task
+        except (_asyncio.CancelledError, Exception):
+            pass
+        return waiting, r.k2s_pending[5]["fut"].done()
+    assert asyncio.run(go()) == (True, False)                         # nic se neodeslalo, čeká se na člověka

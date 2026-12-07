@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import captcha_archive, cpu, schedule, subscriptions, thumbs
+from . import captcha_archive, cpu, ocrjobs, schedule, subscriptions, thumbs
 from .config import Settings
 from .db import ACTIVE, DB
 from .i18n import t
@@ -30,6 +30,8 @@ from .util import (classify_error, fallback_allowed, free_space, host_key, in_sc
                    retry_allowed, sanitize_filename, unique_target)
 
 _PLACE_LOCK = threading.Lock()
+AUTO_ANSWER_MAX = 5                    # na jeden soubor nejvíc tolik automatických pokusů; pak se čeká na ruční zadání
+AUTO_ANSWER_SECONDS = 20.0            # captcha bez odpovědi: po této době se pošle text z prvního řádku text.csv
 TARGET_TIMEOUT = 10.0                  # nejdéle tak dlouho čeká kontrola cílové složky
 TARGET_FAILS_BEFORE_PAUSE = 3          # frontu pozastaví až tolik neúspěšných kontrol v řadě (jedna pomalá odpověď NASu ji nezastaví)
 PENDING = ytdlp.PENDING  # hotové stažení čekající na přesun do cílové složky
@@ -93,6 +95,7 @@ class Runner:
         self._target_checked = -1e9
         self.captcha_sender = None                          # async (jid, obrázek) -> None; posílá captchu uživateli (Telegram)
         self.k2s_waiters: dict[int, asyncio.Future] = {}    # jid -> čekání na odpověď na captchu
+        self.k2s_auto_tries: dict[int, int] = {}            # jid -> kolikrát se poslal automatický text z text.csv
         self.k2s_pending: dict[int, dict] = {}              # jid -> nevyřešená captcha {ch, img, fut, sent}: posílá se jen jednou
         self.secrets = None                                 # Secrets (přihlášení Keep2Share); bez nich běží anonymně
 
@@ -858,9 +861,20 @@ class Runner:
         fut = pend["fut"]
         if not fut.done():
             self.db.update(jid, stage="captcha", eta=None)
+            pend.setdefault("deadline", time.monotonic() + AUTO_ANSWER_SECONDS)   # od odeslání captchy: po této době se použije text z text.csv
             limit = time.monotonic() + float(s.get("k2s_captcha_minutes", 30) or 30) * 60
             while not fut.done():
                 holder.check()
+                if (not pend.get("auto") and time.monotonic() >= pend["deadline"]
+                        and self.k2s_auto_tries.get(jid, 0) < AUTO_ANSWER_MAX):
+                    pend["auto"] = True                                       # jen jednou na tuto captchu
+                    text = ocrjobs.first_text(self.data)
+                    if text:
+                        self.k2s_auto_tries[jid] = self.k2s_auto_tries.get(jid, 0) + 1
+                        log.info("úloha %s: captcha bez odpovědi, posílá se text z text.csv (pokus %s z %s)",
+                                 jid, self.k2s_auto_tries[jid], AUTO_ANSWER_MAX)
+                        fut.set_result(text)
+                        continue
                 left = limit - time.monotonic()
                 if left <= 0:
                     return None, None                                         # odpověď se čeká dál, ale captcha se znovu neposílá
@@ -939,6 +953,7 @@ class Runner:
         finally:
             self.k2s_pending.pop(job["id"], None)
             self.k2s_waiters.pop(job["id"], None)
+            self.k2s_auto_tries.pop(job["id"], None)
             client.close()
         name = self._name(job, info)
         url_ext = PurePosixPath(unquote(urlparse(link).path)).suffix

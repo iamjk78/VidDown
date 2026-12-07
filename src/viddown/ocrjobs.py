@@ -107,6 +107,18 @@ def append_text(data: Path, job_id: int, source: str, text: str, confidence: flo
         os.replace(tmp, path)
 
 
+def first_text(data: Path) -> str | None:
+    """Text z prvního datového řádku text.csv (nejnovější přečtení), nebo None. Jen tvar kódu captchy (2–32 písmen/číslic)."""
+    import re
+    with _TEXT_LOCK:
+        rows = _read_text_rows(text_csv_path(data))
+    body = rows[1:] if rows and rows[0] == TEXT_CSV_HEAD else rows
+    if not body or len(body[0]) < 5:
+        return None
+    text = body[0][4].strip()
+    return text if re.fullmatch(r"[A-Za-z0-9]{2,32}", text) else None
+
+
 def clear_text_csv(data: Path) -> bool:
     """Vymaže obsah text.csv (soubor zůstane prázdný). Vrací True, když soubor existoval."""
     path = text_csv_path(data)
