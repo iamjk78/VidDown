@@ -218,6 +218,60 @@ alter table catalog_items add column ocr_text text;     -- text přečtený v mi
 alter table catalog_items add column ocr_norm text;     -- týž text normalizovaný pro hledání (bez diakritiky, malá písmena)
 """
 
+OCR_MENU_V13 = """
+create table ocr_jobs (
+    id integer primary key autoincrement,
+    source_kind text not null,          -- catalog | queue | history | subs | file
+    source_ref text not null,           -- id položky / úlohy / odběru:položky, u file cesta
+    source_key text,                    -- zdroj pro učení variant: catalog:<source_id> | host webu | ''
+    title text,
+    picture text,                       -- soubor kopie obrázku v <data>/ocr/pictures (<id>.jpg)
+    state text not null default 'queued',   -- queued | running | done | failed | cancelled
+    raw_text text,                      -- text přímo z tesseractu (vybraná varianta)
+    text text,                          -- text po použití aktivních pravidel (zobrazuje se)
+    confidence real,                    -- jistota 0–100 (vážený průměr slov)
+    dropped integer,                    -- počet vyřazených slov (pod prahem jistoty)
+    variant text,                       -- vybraná varianta, např. r90+gray
+    rules_applied text,                 -- JSON seznam id použitých pravidel
+    corrected_text text,                -- ruční oprava (původní text se nemění)
+    corrected_at real,
+    error text,
+    created_at real,
+    started_at real,
+    finished_at real
+);
+create index ocr_jobs_state on ocr_jobs(state, id);
+create index ocr_jobs_finished on ocr_jobs(finished_at);
+create table ocr_corrections (
+    id integer primary key autoincrement,
+    job_id integer not null,
+    before text,
+    after text,
+    created_at real
+);
+create index ocr_corrections_job on ocr_corrections(job_id);
+create table ocr_rules (
+    id integer primary key autoincrement,
+    src text not null,                  -- co OCR přečetlo
+    dst text not null,                  -- čím to nahradit
+    ctx text not null default 'any',    -- word | number | any
+    hits integer not null default 0,    -- kolik oprav pravidlo potvrdilo (aktivní od ocr_rule_hits)
+    applied integer not null default 0, -- kolikrát bylo použito při čtení
+    enabled integer not null default 1,
+    created_at real,
+    updated_at real,
+    unique(src, dst, ctx)
+);
+create table ocr_profiles (
+    source_key text not null,
+    variant text not null,
+    tries integer not null default 0,
+    wins integer not null default 0,
+    conf_sum real not null default 0,
+    primary key(source_key, variant)
+);
+"""
+
 MIGRATIONS: list[tuple[int, object]] = [
     (1, SCHEMA),   # základní schéma (VidDown 0.1.0)
     (2, SUBSCRIPTIONS_V2),   # odběry
@@ -231,6 +285,7 @@ MIGRATIONS: list[tuple[int, object]] = [
     (10, CATALOG_DATE_V10),  # katalog: datum zveřejnění videí, volba u vyřízeného zdroje
     (11, CATALOG_CHOOSE_V11),  # katalog: zdroj se seznamem playlistů
     (12, CATALOG_OCR_V12),     # katalog: text v miniaturách (OCR)
+    (13, OCR_MENU_V13),        # menu OCR: fronta, historie, opravy, pravidla, profily variant
 ]
 
 

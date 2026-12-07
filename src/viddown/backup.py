@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import shutil
+import re
 import sqlite3
 import tempfile
 import time
@@ -27,6 +28,8 @@ log = logging.getLogger("viddown.backup")
 
 FORMAT = 1
 FILES = ("settings.json", "secrets.json", "cookies.txt", "archive.txt")
+OCR_PICS = "ocr/pictures"                    # obrázky historie OCR (sekce 32 plánu), jen se zálohou „s náhledy“
+OCR_PIC_NAME = re.compile(r"^\d+\.jpg$")
 MAX_DB_BYTES = 2 * 1024 ** 3
 MAX_TOTAL_BYTES = 4 * 1024 ** 3
 KEEP_BEFORE = 3
@@ -126,6 +129,10 @@ def create(data: Path, out: Path | None = None, include_thumbs: bool = False, en
                 for p in sorted((data / "thumbs").iterdir()):
                     if p.is_file():
                         zf.write(p, f"thumbs/{p.name}")
+            if include_thumbs and (data / OCR_PICS).is_dir():               # obrázky historie OCR (pravidla a profily jsou v databázi vždy)
+                for p in sorted((data / OCR_PICS).iterdir()):
+                    if p.is_file() and OCR_PIC_NAME.match(p.name):
+                        zf.write(p, f"{OCR_PICS}/{p.name}")
         if encrypt:
             enc = out.with_name(out.name + ".enc")
             dtb.encrypt_file(part, enc)          # klíč zabudovaný v aplikaci
@@ -181,7 +188,8 @@ def _validate_zip(zip_path: Path) -> dict:
         for i in zf.infolist():
             n = i.filename
             ok = n in ("backup.json", "viddown.db") or n in FILES or (
-                n.startswith("thumbs/") and "/" not in n[7:] and n[7:] and ".." not in n)
+                n.startswith("thumbs/") and "/" not in n[7:] and n[7:] and ".." not in n) or (
+                n.startswith(OCR_PICS + "/") and bool(OCR_PIC_NAME.match(n[len(OCR_PICS) + 1:])))
             if not ok and not n.endswith("/"):
                 raise BackupError(f"záloha obsahuje nečekaný soubor: {n}")
             if (i.external_attr >> 16) & 0o170000 == 0o120000:
@@ -303,7 +311,11 @@ def apply(data: Path, zip_path: Path, remap: tuple[str, str] | None = None, key:
                 shutil.copyfileobj(src, out)
         keep = before / ".replaced"                                  # dosavadní soubory (hardlink, jinak kopie) pro případ návratu
         done: list[str] = []
+        old_pics = data / OCR_PICS                                   # obrázky historie OCR patří k obnovované databázi: dosavadní odsunout
+        moved_pics = before / "ocr-pictures"
         try:
+            if old_pics.is_dir():
+                os.replace(old_pics, moved_pics)
             for name in ("viddown.db-wal", "viddown.db-shm"):        # zbytky staré databáze se nesmí přimíchat k nové
                 if (data / name).exists():
                     _keep_old(data / name, keep / name)
@@ -320,6 +332,12 @@ def apply(data: Path, zip_path: Path, remap: tuple[str, str] | None = None, key:
                     os.chmod(dst, 0o600)
         except BaseException:
             _rollback(data, keep, done)
+            if moved_pics.is_dir():                                  # obrázky OCR zpět na původní místo
+                shutil.rmtree(old_pics, ignore_errors=True)
+                try:
+                    os.replace(moved_pics, old_pics)
+                except OSError as e:
+                    log.error("návrat obrázků OCR po neúspěšné obnově: %s", e)
             raise
         shutil.rmtree(incoming, ignore_errors=True)
         shutil.rmtree(keep, ignore_errors=True)

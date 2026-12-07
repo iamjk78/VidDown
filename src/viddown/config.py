@@ -133,6 +133,10 @@ DEFAULTS: dict = {
     "catalog_anim_pages": True,             # při zapnutých animacích hledat náhled i na stránce videa (jeden dotaz navíc na video)
     "catalog_anim_max_mb": 5,               # největší povolená velikost jedné animace (MB, 1–20)
     "catalog_ocr": False,                   # experimentální: číst text v miniaturách katalogu (OCR přes tesseract) a hledat v něm
+    "ocr_places": ["catalog"],              # kde se ukazuje akce „Přidat do OCR“: catalog | queue | history | subs
+    "ocr_history_max": 1000,                # nejvýš tolik dokončených záznamů v historii OCR (50–5000); starší se mažou i s obrázky
+    "ocr_variants": True,                   # zkoušet orientace (0/90/270°) a předzpracování obrázku a vybrat nejjistější čtení
+    "ocr_rule_hits": 2,                     # kolik shodných ručních oprav aktivuje pravidlo záměny (2–5)
     "catalog_slow_browser": True,           # u webů bez podpory yt-dlp zjišťovat podrobnosti i prohlížečem (až nakonec)
     # aktualizace aplikace zevnitř (PLAN.md kap. 18)
     "app_update_repo": "iamjk78/VidDown",    # GitHub repozitář s vydáními (vlastník/název)
@@ -144,6 +148,8 @@ DEFAULTS: dict = {
     "log_level": "INFO",
     "history_days": 0,              # 0 = neomezeně
 }
+
+OCR_PLACES = ("catalog", "queue", "history", "subs")      # místa, kde může být akce „Přidat do OCR“
 
 CHOICES = {
     "perf_mode": ["full", "balanced", "eco"],
@@ -357,6 +363,14 @@ class Settings:
                         raise ValueError("methods must be ytdlp/sniffer")
                 if k == "channel_tabs" and any(x not in ("videos", "shorts", "streams") for x in val):
                     raise ValueError("channel_tabs must be videos/shorts/streams")
+                if k == "ocr_places":
+                    val = list(dict.fromkeys(val))
+                    if any(x not in OCR_PLACES for x in val):
+                        raise ValueError(f"ocr_places must be a subset of {OCR_PLACES}")
+                if k == "ocr_history_max" and not 50 <= val <= 5000:
+                    raise ValueError("ocr_history_max must be 50-5000")
+                if k == "ocr_rule_hits" and not 2 <= val <= 5:
+                    raise ValueError("ocr_rule_hits must be 2-5")
                 current[k] = val
             tmp = self.path.with_suffix(".tmp")
             with open(tmp, "w", encoding="utf-8") as f:                 # fsync: po výpadku proudu nezůstane prázdný soubor

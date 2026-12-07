@@ -21,7 +21,7 @@ from starlette.background import BackgroundTask
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, appupdate, autobackup, backup, catalog, catalogdetails, pagelist, schedule, subscriptions, thumbs, updater
+from . import __version__, appupdate, autobackup, backup, catalog, catalogdetails, pagelist, schedule, server_ocr, subscriptions, thumbs, updater
 from .resolvers import cookiepolicy, k2s
 from .config import DEFAULTS, CHOICES, cookies_path
 from .probe import probe_url
@@ -1400,6 +1400,9 @@ def create_app(app_state) -> FastAPI:
             raise HTTPException(400, msg)
         return {"ok": True}
 
+    # ------------------------------------------------------------ menu OCR (sekce 32 plánu)
+    server_ocr.register(app, S)
+
     # ------------------------------------------------------------ statické soubory
     app.mount("/static", StaticFiles(directory=WEB), name="static")
 
@@ -1407,7 +1410,7 @@ def create_app(app_state) -> FastAPI:
     async def index():
         # odkazy na JS a CSS dostanou číslo verze podle obsahu, takže prohlížeč nikdy nepoužije starou kopii
         html = (WEB / "index.html").read_text(encoding="utf-8")
-        for name in ("app.js", "app.css"):
+        for name in ("app.js", "app.css", "ocr.js", "ocr.css"):
             v = hashlib.md5((WEB / name).read_bytes()).hexdigest()[:10]
             html = html.replace(f"/static/{name}", f"/static/{name}?v={v}")
         return Response(html, media_type="text/html", headers={"Cache-Control": "no-cache"})

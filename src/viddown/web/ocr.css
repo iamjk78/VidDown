@@ -1,0 +1,33 @@
+/* Menu OCR (sekce 32 plánu) */
+.ocr-status{align-items:center}
+.ocr-tabs{margin:14px 0 14px}
+.ocr-n{display:inline-block;min-width:16px;padding:0 5px;margin-left:4px;border-radius:99px;background:var(--accent-soft);color:var(--accent-text);font-size:11px;font-weight:700;text-align:center}
+.ocr-panels{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px}
+.ocr-panel{padding:14px 16px;min-height:150px}
+.ocr-lab{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:11px;font-weight:700;letter-spacing:.04em;color:var(--accent-text);background:var(--accent-soft);display:inline-block;padding:1px 8px;border-radius:6px;margin-bottom:10px}
+.ocr-pic{display:flex;justify-content:center;margin-bottom:8px}
+.ocr-txt{white-space:pre-wrap;word-break:break-word;font-size:14px;line-height:1.45;max-height:220px;overflow:auto}
+.ocr-none{padding:28px 0;text-align:center}
+.ocr-list{overflow:hidden}
+.ocr-row{display:flex;align-items:center;gap:12px;padding:10px 14px;border-top:1px solid var(--border)}
+.ocr-row:first-child{border-top:none}
+.ocr-row.top{align-items:flex-start}
+.ocr-th{width:96px;height:54px;object-fit:cover;border-radius:6px;background:var(--surface2);flex:none;display:block}
+.ocr-th.big{width:100%;max-width:320px;height:auto;max-height:180px;object-fit:contain}
+.ocr-th0{display:flex;align-items:center;justify-content:center;color:var(--muted)}
+.ocr-ttl{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;max-width:100%;min-width:0}
+.ocr-bar{margin-bottom:12px;align-items:center}
+.ocr-low{color:var(--warn);font-weight:600}
+.ocr-read{white-space:pre-wrap;word-break:break-word;line-height:1.45}
+.ocr-read.old{color:var(--muted);text-decoration:line-through;text-decoration-color:var(--border2)}
+.ocr-corr{margin-top:4px;padding:6px 10px;border-radius:8px;background:var(--ok-soft);white-space:pre-wrap;word-break:break-word}
+.ocr-orig{white-space:pre-wrap;word-break:break-word;padding:6px 10px;border-radius:8px;background:var(--surface2);color:var(--text2)}
+.ocr-edit textarea{margin-top:2px;font-size:13px}
+.ocr-err{min-height:16px;margin-top:4px}
+.ocr-acts{flex:none;align-items:stretch}
+.ocr-rule{min-width:140px}
+.ocr-rule code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;background:var(--surface2);padding:1px 6px;border-radius:5px;font-size:13px}
+.ocr-set{padding:6px 18px}
+.ocr-set>div{padding:14px 0;border-top:1px solid var(--border)}
+.ocr-set>div:first-child{border-top:none}
+@media(max-width:640px){.ocr-row{flex-wrap:wrap}.ocr-th{width:72px;height:42px}}
