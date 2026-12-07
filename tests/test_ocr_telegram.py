@@ -1,5 +1,6 @@
 """OCR přes Telegram: obrázek poslaný botovi jde do fronty OCR a bot po přečtení upraví odpověď na výsledek."""
 import asyncio
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -316,3 +317,30 @@ def test_captcha_copy_in_new_pictures_becomes_file_job(env):
     row = env.st.db.query("select source_kind, state, picture from ocr_jobs")[0]
     assert row["source_kind"] == "file" and row["state"] == "queued"
     assert row["picture"] == "Processed_picture/captcha-20261207-010101-1-abc123.jpg"
+
+
+def test_finished_telegram_reading_sends_source_picture_with_text(env, monkeypatch):
+    """Po přečtení se pošle fotka, ze které se četlo, jako odpověď; přečtený text je v popisku a zpráva se zkrátí."""
+    d = ocrjobs.processed_dir(env.st.data)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "tg-abc.jpg").write_bytes(JPEG)
+    posts = []
+
+    class Resp:
+        def json(self):
+            return {"ok": True, "result": {"message_id": 1}}
+
+    async def post(url, data=None, files=None, timeout=None):
+        posts.append((url, data, files))
+        return Resp()
+    env.bot._client.post = post
+    row = tg_row(env)
+    row["picture"] = "Processed_picture/tg-abc.jpg"
+    row["moved_at"] = time.time() - 4.2
+    asyncio.run(env.bot.on_ocr_finished(row))
+    assert len(posts) == 1 and posts[0][0].endswith("/sendPhoto")
+    data, files = posts[0][1], posts[0][2]
+    assert data["reply_to_message_id"] == 55 and "Sleva 50" in data["caption"]
+    assert "Čtení trvalo 4." in data["caption"]                      # délka od přesunu do odeslání
+    assert files["photo"][1] == JPEG
+    assert "Sleva 50" not in edits(env.bot)[-1]                     # text už je v popisku fotky

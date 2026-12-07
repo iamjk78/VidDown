@@ -299,6 +299,7 @@ MIGRATIONS: list[tuple[int, object]] = [
     (12, CATALOG_OCR_V12),     # katalog: text v miniaturách (OCR)
     (13, OCR_MENU_V13),        # menu OCR: fronta, historie, opravy, pravidla, profily variant
     (14, CAPTCHA_ARCHIVE_V14),  # archiv captch Keep2Share (obrázky, bez textu odpovědi)
+    (15, "alter table ocr_jobs add column moved_at real"),  # kdy skener přesunul obrázek do Processed_picture (měření délky čtení)
 ]
 
 

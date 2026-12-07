@@ -413,14 +413,46 @@ class TelegramBot:
                     body = t(L, "ocr_empty", id=row["id"])
                 else:
                     conf = row.get("confidence")
-                    more = len(text) > OCR_REPLY_CHARS
-                    body = t(L, "ocr_done", id=row["id"], conf=f"{conf:.0f}" if isinstance(conf, (int, float)) else "?") \
-                        + "\n\n" + text[:OCR_REPLY_CHARS] + ("\n…" + t(L, "ocr_cut") if more else "")
+                    conf_s = f"{conf:.0f}" if isinstance(conf, (int, float)) else "?"
+                    body = t(L, "ocr_done", id=row["id"], conf=conf_s) \
+                        + "\n\n" + text[:OCR_REPLY_CHARS] + ("\n…" + t(L, "ocr_cut") if len(text) > OCR_REPLY_CHARS else "")
+                    if await self._send_ocr_picture(target, row, text, conf_s):
+                        body = t(L, "ocr_done_short", id=row["id"])     # text je v popisku fotky, zpráva se jen zkrátí
         elif row["state"] == "cancelled":
             body = t(L, "ocr_cancelled", id=row["id"])
         else:
             body = t(L, "ocr_failed", err=(row.get("error") or "")[:200])
         await self.edit(target[0], target[1], body)
+
+    async def _send_ocr_picture(self, target: tuple, row: dict, text: str, conf: str) -> bool:
+        """Pošle obrázek, ze kterého se text četl, jako odpověď na zprávu z Telegramu; přečtený text je v popisku (limit 1024 znaků,
+        zbytek jde jako další zpráva). False = obrázek není k dispozici nebo odeslání selhalo (text se pak pošle v běžné zprávě)."""
+        from . import ocrjobs
+        st = getattr(self, "app", None)
+        if st is None or not ocrjobs.picture_ok(row.get("picture")):
+            return False
+        path = ocrjobs.picture_path(st.data, row["picture"])
+        if not path.is_file():
+            return False
+        head = t(self.lang(), "ocr_done", id=row["id"], conf=conf) + "\n"
+        if isinstance(row.get("moved_at"), (int, float)):                  # od přesunu obrázku do Processed_picture
+            head += t(self.lang(), "ocr_took", sec=f"{time.time() - row['moved_at']:.1f}") + "\n"
+        head += "\n"
+        room = 1000 - len(head)
+        caption = head + text[:room] + ("…" if len(text) > room else "")
+        try:
+            data = await asyncio.to_thread(path.read_bytes)
+            r = await self._client.post(API.format(token=self._token, method="sendPhoto"),
+                                        data={"chat_id": target[0], "caption": caption, "reply_to_message_id": target[1]},
+                                        files={"photo": (path.name, data, "image/jpeg")}, timeout=60)
+            if not r.json().get("ok"):
+                return False
+        except Exception as e:  # noqa: BLE001 - chyba fotky nesmí zrušit výsledek OCR
+            log.warning("OCR: fotku ke čtení nejde poslat: %s", e)
+            return False
+        if len(text) > room:
+            await self.send(text[room:room + OCR_REPLY_CHARS], target[0])
+        return True
 
     # ------------------------------------------------------------ aktualizace aplikace
     async def _app_status(self, check: bool = True) -> None:

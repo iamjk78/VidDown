@@ -496,13 +496,14 @@ def scan_new(st) -> int | None:
             dest = pdir / src.name
             os.replace(src, dest)
             new_pic = f"{PROCESSED_DIR}/{dest.name}"
+            moved = time.time()
             with st.db.conn() as c:
                 if rows:
-                    c.execute("update ocr_jobs set picture=? where id=?", (new_pic, rows[0]["id"]))
+                    c.execute("update ocr_jobs set picture=?, moved_at=? where id=?", (new_pic, moved, rows[0]["id"]))
                     jid = rows[0]["id"]
                 else:
-                    cur = c.execute("insert into ocr_jobs(source_kind, source_ref, source_key, title, state, picture, created_at) "
-                                    "values(?,?,?,?, 'queued', ?, ?)", ("file", src.name, "", src.name, new_pic, time.time()))
+                    cur = c.execute("insert into ocr_jobs(source_kind, source_ref, source_key, title, state, picture, created_at, moved_at) "
+                                    "values(?,?,?,?, 'queued', ?, ?, ?)", ("file", src.name, "", src.name, new_pic, moved, moved))
                     jid = cur.lastrowid
             first = first or jid
         except OSError:
