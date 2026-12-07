@@ -97,6 +97,14 @@ class Runner:
         self.secrets = None                                 # Secrets (přihlášení Keep2Share); bez nich běží anonymně
 
     # ------------------------------------------------------------ pomocné
+    def _ffmpeg_path(self) -> str | None:
+        """Cesta k ffmpeg ze správce enginů (pro převod captch na JPEG); None = hledat v PATH."""
+        try:
+            p = self.engines.get("ffmpeg").bin_path()
+            return str(p) if p else None
+        except Exception:  # noqa: BLE001 - archiv nesmí shodit captchu
+            return None
+
     def ctx(self) -> Ctx:
         return Ctx(self.settings.all(), self.engines, self.data)
 
@@ -834,7 +842,7 @@ class Runner:
             except k2s.K2SError as e:
                 log.info("úloha %s: captchu nejde získat (%s)", jid, e.kind)
                 return None, None
-            rid = captcha_archive.save(self.db, self.settings, self.data, jid, img)
+            rid = captcha_archive.save(self.db, self.settings, self.data, jid, img, self._ffmpeg_path())
             pend = {"ch": ch, "img": img, "fut": asyncio.get_running_loop().create_future(), "sent": False, "arch": rid}
             self.k2s_pending[jid] = pend
             self.k2s_waiters[jid] = pend["fut"]

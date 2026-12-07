@@ -280,10 +280,13 @@ def test_worker_start_removes_stale_temp_files(env, fake_ocr):
 def test_scanner_moves_picture_to_processed_and_worker_clears_current_picture(env, fake_ocr):
     env.bot.files = {"a": JPEG}
     asyncio.run(env.bot.handle(photo_msg(("a", 500), caption="Účet")))
-    assert len(list(ocrjobs.new_dir(env.st.data).glob("*.json"))) == 1
+    assert len(list(ocrjobs.new_dir(env.st.data).glob("tg-*.jpg"))) == 1          # hotový soubor, žádný .part
+    assert list(ocrjobs.new_dir(env.st.data).glob("*.part")) == []
+    assert env.st.db.query("select picture from ocr_jobs")[0]["picture"].startswith("New_pictures/")
     jid = ocrjobs.scan_new(env.st)
     row = env.st.db.query("select * from ocr_jobs where id=?", (jid,))[0]
     assert row["state"] == "queued" and row["picture"].startswith("Processed_picture/")
+
     assert ocrjobs.picture_path(env.st.data, row["picture"]).read_bytes() == JPEG
     assert list(ocrjobs.new_dir(env.st.data).iterdir()) == []                     # New_pictures je prázdná
     assert ocrjobs.scan_new(env.st) is None                                       # nic dalšího nečeká
@@ -303,3 +306,13 @@ def test_scanner_moves_picture_to_processed_and_worker_clears_current_picture(en
         ocrjobs.OcrWorker._read = orig
     assert seen and seen[0] == ocrjobs.picture_path(env.st.data, row["picture"])  # OCR dostal cestu z proměnné
     assert worker_ref["w"].current_picture is None                                 # po přečtení prázdná
+
+
+def test_captcha_copy_in_new_pictures_becomes_file_job(env):
+    d = ocrjobs.new_dir(env.st.data)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "captcha-20261207-010101-1-abc123.jpg").write_bytes(JPEG)
+    assert ocrjobs.scan_new(env.st) is not None
+    row = env.st.db.query("select source_kind, state, picture from ocr_jobs")[0]
+    assert row["source_kind"] == "file" and row["state"] == "queued"
+    assert row["picture"] == "Processed_picture/captcha-20261207-010101-1-abc123.jpg"

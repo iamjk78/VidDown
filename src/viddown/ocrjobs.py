@@ -61,8 +61,7 @@ def pictures_dir(data: Path) -> Path:
 
 NEW_DIR = "New_pictures"                          # obrázky poslané botem čekají tady, než je skener převezme
 PROCESSED_DIR = "Processed_picture"               # převzaté obrázky z Telegramu (jejich cesta je v `picture` záznamu)
-PROCESSED_NAME = re.compile(r"^Processed_picture/[A-Za-z0-9][A-Za-z0-9._-]*$")
-NEW_EXT = re.compile(r"^\.(jpg|jpeg|png|webp|gif|bmp|tif|tiff|img)$")
+PROCESSED_NAME = re.compile(r"^(Processed_picture|New_pictures)/[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 
 def new_dir(data: Path) -> Path:
@@ -119,13 +118,14 @@ def clear_text_csv(data: Path) -> bool:
 
 
 def picture_ok(name: str | None) -> bool:
-    """Název obrázku záznamu: `<id>.jpg` v pictures, nebo `Processed_picture/<soubor>` u Telegramu."""
+    """Název obrázku záznamu: `<id>.jpg` v pictures, nebo `Processed_picture/<soubor>` (případně `New_pictures/<soubor>`) u Telegramu."""
     return bool(name) and (bool(PICTURE_NAME.match(name)) or bool(PROCESSED_NAME.match(name)))
 
 
 def picture_path(data: Path, name: str | None) -> Path:
     if name and PROCESSED_NAME.match(name):
-        return processed_dir(data) / name.split("/", 1)[1]
+        folder, fname = name.split("/", 1)
+        return (processed_dir(data) if folder == PROCESSED_DIR else new_dir(data)) / fname
     return pictures_dir(data) / (name or "")
 
 
@@ -429,75 +429,74 @@ def enqueue(st, items: list[dict]) -> dict:
     return {"added": added, "skipped": skipped, "errors": errors}
 
 
-def telegram_drop(st, data: bytes, ext: str, chat: str, msg_id: int, file_uid: str, title: str) -> str:
-    """Uloží obrázek poslaný botem do New_pictures (soubor + metadata `.json`; json přichází jako poslední = hotovo).
-    `msg_id` je odpověď bota, kterou po přečtení upraví na výsledek. Vrací "ok" | "dup" | "fail".
-    „dup“ = stejný obrázek (file_unique_id) už čeká nebo se čte."""
+def telegram_drop(st, data: bytes, chat: str, msg_id: int, file_uid: str, title: str) -> str:
+    """Uloží obrázek poslaný botem do New_pictures jako `tg-<náhodný>.jpg` (zapisuje se jako `.part`, přejmenuje se až po úplném
+    zápisu) a založí frontový záznam s metadaty. Jiné formáty než JPEG se převedou přes ffmpeg. `msg_id` je odpověď bota,
+    kterou po přečtení upraví na výsledek. Vrací "ok" | "dup" | "fail"; „dup“ = stejný obrázek (file_unique_id) už čeká nebo se čte."""
+    from . import captcha_archive
     uid = str(file_uid or "").strip()
-    ext = (ext or "").lower()
-    if not uid or ":" in uid or not NEW_EXT.match(ext) or not data:
+    if not uid or ":" in uid or not data:
         return "fail"
     tail = ":" + uid                                   # přesná shoda konce (LIKE by nerozlišil velikost písmen)
     dup = st.db.query("select 1 from ocr_jobs where source_kind=? and substr(source_ref, -?)=? "
-                      "and state in ('preparing','queued','running') limit 1", (TELEGRAM, len(tail), tail))
+                      "and state in ('queued','running') limit 1", (TELEGRAM, len(tail), tail))
     if dup:
         return "dup"
+    jpg = captcha_archive.to_jpeg(data, _ffmpeg(st))
+    if jpg is None:
+        return "fail"
+    folder = new_dir(st.data)
+    part = folder / f"tg-{secrets.token_hex(8)}.part"
+    final = part.with_suffix(".jpg")
     try:
-        folder = new_dir(st.data)
         folder.mkdir(parents=True, exist_ok=True)
-        base = f"{time.strftime('%Y%m%d-%H%M%S')}-{secrets.token_hex(4)}"
-        img = folder / f"{base}{ext}"
-        part = folder / f"{base}.part"
-        part.write_bytes(data)
-        os.replace(part, img)
-        meta = {"chat": str(chat), "msg_id": int(msg_id), "uid": uid, "title": (title or "").strip()[:200], "ext": ext}
-        tmp = folder / f"{base}.json.tmp"
-        tmp.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
-        os.replace(tmp, folder / f"{base}.json")
-        return "ok"
+        part.write_bytes(jpg)
+        os.replace(part, final)
     except OSError:
         log.exception("OCR: uložení obrázku z Telegramu do New_pictures selhalo")
+        part.unlink(missing_ok=True)
         return "fail"
+    ref = f"{chat}:{int(msg_id)}:{uid}"
+    with st.db.conn() as c:
+        c.execute("insert into ocr_jobs(source_kind, source_ref, source_key, title, state, picture, created_at) "
+                  "values(?,?,?,?, 'queued', ?, ?)",
+                  (TELEGRAM, ref, TELEGRAM, (title or "").strip()[:200], f"{NEW_DIR}/{final.name}", time.time()))
+    return "ok"
 
 
 def scan_new(st) -> int | None:
-    """Skener složky New_pictures: nejstarší hotový obrázek přesune do Processed_picture a založí čekající záznam.
-    Vrací id nového záznamu, nebo None (nic nového / chyba)."""
+    """Skener New_pictures: každý hotový .jpg přesune do Processed_picture. Obrázku z Telegramu přiřadí jeho záznam
+    (cesta v `picture` se změní na Processed_picture); obrázek bez záznamu (kopie captchy) dostane nový záznam druhu `file`.
+    Vrací id prvního zařazeného záznamu, nebo None (nic nového)."""
     folder = new_dir(st.data)
     if not folder.is_dir():
         return None
-    for meta_path in sorted(folder.glob("*.json")):
+    first = None
+    for src in sorted(folder.glob("*.jpg")):
+        rel = f"{NEW_DIR}/{src.name}"
         try:
-            m = json.loads(meta_path.read_text(encoding="utf-8"))
-            ext = str(m["ext"])
-            if not NEW_EXT.match(ext):
-                raise ValueError("přípona")
-            src = folder / f"{meta_path.stem}{ext}"
-        except (OSError, ValueError, KeyError, TypeError):
-            log.warning("OCR: neplatné metadata v New_pictures: %s", meta_path.name)
-            meta_path.unlink(missing_ok=True)
-            continue
-        if not src.is_file():
-            meta_path.unlink(missing_ok=True)
-            continue
-        try:
+            rows = st.db.query("select id, state from ocr_jobs where picture=? order by id desc limit 1", (rel,))
+            if rows and rows[0]["state"] != "queued":          # zrušený nebo hotový záznam: obrázek už nikdo nečeká
+                src.unlink(missing_ok=True)
+                continue
             pdir = processed_dir(st.data)
             pdir.mkdir(parents=True, exist_ok=True)
             dest = pdir / src.name
             os.replace(src, dest)
-            meta_path.unlink(missing_ok=True)
-            ref = f"{m['chat']}:{int(m['msg_id'])}:{m['uid']}"
-            title = str(m.get("title") or "")
+            new_pic = f"{PROCESSED_DIR}/{dest.name}"
             with st.db.conn() as c:
-                cur = c.execute(
-                    "insert into ocr_jobs(source_kind, source_ref, source_key, title, state, picture, created_at) "
-                    "values(?,?,?,?, 'queued', ?, ?)",
-                    (TELEGRAM, ref, TELEGRAM, title, f"{PROCESSED_DIR}/{dest.name}", time.time()))
-                return cur.lastrowid
-        except (OSError, ValueError, KeyError, TypeError):
+                if rows:
+                    c.execute("update ocr_jobs set picture=? where id=?", (new_pic, rows[0]["id"]))
+                    jid = rows[0]["id"]
+                else:
+                    cur = c.execute("insert into ocr_jobs(source_kind, source_ref, source_key, title, state, picture, created_at) "
+                                    "values(?,?,?,?, 'queued', ?, ?)", ("file", src.name, "", src.name, new_pic, time.time()))
+                    jid = cur.lastrowid
+            first = first or jid
+        except OSError:
             log.exception("OCR: převzetí obrázku %s selhalo", src.name)
-            return None
-    return None
+    return first
+
 
 def telegram_target(row: dict) -> tuple[str, int] | None:
     """(chat, id odpovědi bota) ze záznamu druhu telegram, jinak None."""
@@ -686,7 +685,8 @@ class OcrWorker:
 
     def _claim(self) -> dict | None:
         db = self.st.db
-        rows = db.query("select * from ocr_jobs where state='queued' order by id limit 1")
+        rows = db.query("select * from ocr_jobs where state='queued' and (picture is null or picture not like ?) "
+                        "order by id limit 1", (f"{NEW_DIR}/%",))
         if not rows:
             return None
         job = rows[0]
@@ -802,7 +802,8 @@ class OcrWorker:
                 if not exe or not lang:
                     await _sleep(stop, IDLE)
                     continue
-                await asyncio.to_thread(scan_new, self.st)     # nový obrázek z New_pictures → Processed_picture + čekající záznam
+                while await asyncio.to_thread(scan_new, self.st) is not None:   # nové obrázky z New_pictures → Processed_picture
+                    pass
                 job = await asyncio.to_thread(self._claim)
                 if job is None:
                     await _sleep(stop, IDLE)
@@ -818,7 +819,7 @@ class OcrWorker:
 def _clean_temp(data: Path) -> None:
     """Dočasné soubory po pádu uprostřed zařazování (rozepsaný obrázek z Telegramu, miniatura odběru) starší než PREPARING_STALE."""
     limit = time.time() - PREPARING_STALE
-    for folder, pat in ((new_dir(data), "*.part"), (new_dir(data), "*.json.tmp"), (pictures_dir(data), "sub-*.dl")):
+    for folder, pat in ((new_dir(data), "*.part"), (pictures_dir(data), "sub-*.dl")):
         for f in folder.glob(pat) if folder.is_dir() else []:
             try:
                 if f.is_file() and f.stat().st_mtime < limit:

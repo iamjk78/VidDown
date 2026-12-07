@@ -10,7 +10,6 @@ import json
 import re
 import logging
 import time
-from pathlib import Path
 
 import httpx
 
@@ -382,7 +381,6 @@ class TelegramBot:
             info = await self.call("getFile", file_id=img["file_id"])
             if int(info.get("file_size") or 0) > OCR_MAX_BYTES or not info.get("file_path"):
                 raise RuntimeError(t(L, "ocr_too_big"))
-            ext = Path(str(info["file_path"])).suffix.lower() or ".img"
             r = await self._client.get(FILE_API.format(token=self._token, path=info["file_path"]), timeout=60)
             if r.status_code != 200 or not r.content or len(r.content) > OCR_MAX_BYTES:
                 raise RuntimeError(f"HTTP {r.status_code}")
@@ -390,7 +388,7 @@ class TelegramBot:
             log.warning("OCR obrázek z Telegramu: %s", e)
             await self.edit(chat, mid, t(L, "ocr_failed", err=str(e)[:200]))
             return None
-        return await asyncio.to_thread(ocrjobs.telegram_drop, st, r.content, ext, chat, mid,
+        return await asyncio.to_thread(ocrjobs.telegram_drop, st, r.content, chat, mid,
                                        img.get("file_unique_id") or "", self._ocr_title(msg))
 
     async def on_ocr_finished(self, row: dict) -> None:

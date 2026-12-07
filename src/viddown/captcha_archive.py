@@ -8,12 +8,16 @@ from __future__ import annotations
 import logging
 import os
 import secrets
+import shutil
+import subprocess
 import time
 from pathlib import Path
 
 log = logging.getLogger("viddown.captcha")
 
 FOLDER = "captcha"
+JPEG_MAGIC = b"\xff\xd8\xff"
+JPEG_PREFIX = "captcha-"                          # JPEG kopie v New_pictures (nepatří do záznamů OCR)
 
 
 def folder(data: Path) -> Path:
@@ -29,8 +33,41 @@ def _under_folder(data: Path, path: str) -> bool:
         return False
 
 
-def save(db, settings, data: Path, job_id: int, image: bytes) -> int | None:
-    """Uloží obrázek a vrátí číslo záznamu (None = archiv je vypnutý nebo se zápis nepovedl; chyba nesmí zastavit captchu)."""
+def to_jpeg(image: bytes, ffmpeg: str | None = None) -> bytes | None:
+    """JPEG z obrázku: JPEG se vrátí beze změny, jiné formáty převede ffmpeg. None = nejde převést."""
+    if image[:3] == JPEG_MAGIC:
+        return image
+    exe = ffmpeg or shutil.which("ffmpeg")
+    if not exe or not image:
+        return None
+    try:
+        r = subprocess.run([exe, "-v", "error", "-i", "pipe:0", "-f", "image2", "-c:v", "mjpeg", "-q:v", "2", "pipe:1"],
+                           input=image, capture_output=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 and r.stdout[:3] == JPEG_MAGIC else None
+
+
+def save_jpeg_copy(data: Path, job_id: int, image: bytes, ffmpeg: str | None = None) -> str | None:
+    """Uloží JPEG kopii captchy do <data>/ocr/New_pictures. Archiv (původní soubor) tím není dotčen."""
+    from . import ocrjobs
+    jpg = to_jpeg(image, ffmpeg)
+    if jpg is None:
+        log.warning("captcha: JPEG kopii nelze vytvořit (chybí ffmpeg nebo nepodporovaný formát)")
+        return None
+    d = ocrjobs.new_dir(data)
+    d.mkdir(parents=True, exist_ok=True)
+    name = f"{JPEG_PREFIX}{time.strftime('%Y%m%d-%H%M%S')}-{int(job_id or 0)}-{secrets.token_hex(3)}.jpg"
+    path = d / name
+    tmp = path.with_suffix(".tmp")
+    tmp.write_bytes(jpg)
+    os.replace(tmp, path)
+    return str(path)
+
+
+def save(db, settings, data: Path, job_id: int, image: bytes, ffmpeg: str | None = None) -> int | None:
+    """Uloží obrázek a vrátí číslo záznamu (None = archiv je vypnutý nebo se zápis nepovedl; chyba nesmí zastavit captchu).
+    Původní obrázek zůstává v archivu; navíc se uloží JPEG kopie do New_pictures (její selhání archiv neruší)."""
     if not settings.get("captcha_archive", True):
         return None
     try:
@@ -46,6 +83,10 @@ def save(db, settings, data: Path, job_id: int, image: bytes) -> int | None:
             rid = c.execute("insert into captcha_archive(job_id, created_at, sent, path, size) values(?,?,0,?,?)",
                             (int(job_id or 0), now, str(path), len(image))).lastrowid
         settings.update({"path_to_picture": str(path)})
+        try:
+            save_jpeg_copy(data, job_id, image, ffmpeg)
+        except Exception:  # noqa: BLE001 - kopie v New_pictures nesmí shodit archiv
+            log.exception("captcha: JPEG kopie selhala")
         prune(db, settings, data)
         return rid
     except Exception:  # noqa: BLE001 - archiv nesmí shodit Keep2Share
@@ -66,11 +107,25 @@ def prune(db, settings, data: Path) -> int:
     except (TypeError, ValueError):
         days = 30
     limit = time.time() - days * 86400
+    _prune_jpeg_copies(data, limit)
     rows = db.query("select id, path from captcha_archive where created_at < ?", (limit,))
     n = _delete(db, data, rows)
     if n:
         _sync_latest(db, settings)
     return n
+
+
+def _prune_jpeg_copies(data: Path, limit: float) -> None:
+    from . import ocrjobs
+    d = ocrjobs.new_dir(data)
+    if not d.is_dir():
+        return
+    for f in d.glob(f"{JPEG_PREFIX}*.jpg"):
+        try:
+            if f.stat().st_mtime < limit:
+                f.unlink()
+        except OSError:
+            log.warning("captcha: kopii %s nejde smazat", f.name)
 
 
 def list_items(db, limit: int = 50, offset: int = 0) -> dict:

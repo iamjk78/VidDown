@@ -1,6 +1,7 @@
 """Archiv captch Keep2Share: uložení před odesláním, retence, mazání, path_to_picture, ZIP a API."""
 import asyncio
 import io
+import os
 import time
 import zipfile
 from pathlib import Path
@@ -15,6 +16,7 @@ from viddown.config import Settings
 from viddown.db import DB
 
 PNG = b"\x89PNG\r\n\x1a\n" + b"c" * 300
+JPG = b"\xff\xd8\xff" + b"c" * 300
 
 
 class St:
@@ -244,3 +246,45 @@ def test_invalid_text_is_rejected_and_nothing_is_stored(st, answer_client):
     for bad in ["x", "a" * 33, "ab cd", "ahoj!", "", 12, None]:
         assert answer_client.post("/api/captcha/answer", json={"text": bad}).status_code == 400
     assert st.settings.get("text_code") == "puvodni"
+
+
+def test_jpeg_copy_goes_to_new_pictures_and_archive_stays_put(st):
+    from viddown import ocrjobs
+    rid = captcha_archive.save(st.db, st.settings, st.data, 8, JPG)
+    assert rid is not None
+    assert Path(rows(st)[0]["path"]).parent == (st.data / "captcha")          # archiv zůstává, kde byl
+    copies = list(ocrjobs.new_dir(st.data).glob("captcha-*.jpg"))
+    assert len(copies) == 1 and copies[0].read_bytes() == JPG
+
+
+def test_png_archive_keeps_original_bytes_and_jpeg_copy_is_converted(st):
+    import shutil
+    import subprocess
+    from viddown import ocrjobs
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        pytest.skip("ffmpeg není k dispozici")
+    png = subprocess.run([exe, "-v", "error", "-f", "lavfi", "-i", "color=c=red:s=16x16", "-frames:v", "1",
+                          "-f", "image2", "-c:v", "png", "pipe:1"], capture_output=True).stdout
+    assert png[:4] == b"\x89PNG"
+    captcha_archive.save(st.db, st.settings, st.data, 9, png, exe)
+    assert open(rows(st)[0]["path"], "rb").read() == png                      # archiv: původní PNG
+    copy = next(ocrjobs.new_dir(st.data).glob("captcha-*.jpg"))
+    assert copy.read_bytes()[:3] == b"\xff\xd8\xff"
+
+
+def test_failed_jpeg_copy_does_not_stop_archive(st):
+    rid = captcha_archive.save(st.db, st.settings, st.data, 10, b"neni obrazek", "/nonexistent/ffmpeg")
+    assert rid is not None and rows(st)[0]["id"] == rid                       # archiv se uložil
+    from viddown import ocrjobs
+    assert not list(ocrjobs.new_dir(st.data).glob("captcha-*.jpg") if ocrjobs.new_dir(st.data).exists() else [])
+
+
+def test_prune_removes_old_jpeg_copies(st):
+    from viddown import ocrjobs
+    captcha_archive.save(st.db, st.settings, st.data, 11, JPG)
+    copy = next(ocrjobs.new_dir(st.data).glob("captcha-*.jpg"))
+    old = time.time() - 31 * 86400
+    os.utime(copy, (old, old))
+    captcha_archive.prune(st.db, st.settings, st.data)
+    assert not copy.exists()
