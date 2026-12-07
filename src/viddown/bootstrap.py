@@ -10,7 +10,7 @@ import os
 import sys
 
 # Co umí obraz. Zvyšuje se při změně závislostí (pyproject.toml) nebo Dockerfile; vydání může vyžadovat vyšší hodnotu.
-IMAGE_API = 2   # 2: závislost cryptography (šifrované zálohy .dtb)
+IMAGE_API = 3   # 2: závislost cryptography (šifrované zálohy .dtb); 3: tesseract-ocr (OCR)
 
 
 def _choose(argv: list[str]):
