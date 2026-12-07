@@ -107,7 +107,7 @@ def prune(db, settings, data: Path) -> int:
     except (TypeError, ValueError):
         days = 30
     limit = time.time() - days * 86400
-    _prune_jpeg_copies(data, limit)
+    _prune_jpeg_copies(db, data, limit)
     rows = db.query("select id, path from captcha_archive where created_at < ?", (limit,))
     n = _delete(db, data, rows)
     if n:
@@ -115,17 +115,23 @@ def prune(db, settings, data: Path) -> int:
     return n
 
 
-def _prune_jpeg_copies(data: Path, limit: float) -> None:
+def _prune_jpeg_copies(db, data: Path, limit: float) -> None:
+    """Smaže JPEG kopie captch starší než captcha_archive_days: v New_pictures i v Processed_picture (tam je přesune skener OCR).
+    U záznamu OCR se pak vynuluje cesta k obrázku; přečtený text v historii zůstane."""
     from . import ocrjobs
-    d = ocrjobs.new_dir(data)
-    if not d.is_dir():
-        return
-    for f in d.glob(f"{JPEG_PREFIX}*.jpg"):
-        try:
-            if f.stat().st_mtime < limit:
+    for d in (ocrjobs.new_dir(data), ocrjobs.processed_dir(data)):
+        if not d.is_dir():
+            continue
+        for f in d.glob(f"{JPEG_PREFIX}*.jpg"):
+            try:
+                if f.stat().st_mtime >= limit:
+                    continue
                 f.unlink()
-        except OSError:
-            log.warning("captcha: kopii %s nejde smazat", f.name)
+            except OSError:
+                log.warning("captcha: kopii %s nejde smazat", f.name)
+                continue
+            with db.conn() as c:
+                c.execute("update ocr_jobs set picture=null where picture=?", (f"{ocrjobs.PROCESSED_DIR}/{f.name}",))
 
 
 def list_items(db, limit: int = 50, offset: int = 0) -> dict:

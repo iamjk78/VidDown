@@ -288,3 +288,21 @@ def test_prune_removes_old_jpeg_copies(st):
     os.utime(copy, (old, old))
     captcha_archive.prune(st.db, st.settings, st.data)
     assert not copy.exists()
+
+
+def test_prune_removes_old_copies_in_processed_picture_and_clears_ocr_picture(st):
+    from viddown import ocrjobs
+    captcha_archive.save(st.db, st.settings, st.data, 12, JPG)
+    copy = next(ocrjobs.new_dir(st.data).glob("captcha-*.jpg"))
+    pdir = ocrjobs.processed_dir(st.data)
+    pdir.mkdir(parents=True, exist_ok=True)
+    moved = pdir / copy.name
+    os.replace(copy, moved)
+    with st.db.conn() as c:
+        jid = c.execute("insert into ocr_jobs(source_kind, source_ref, source_key, title, state, picture, created_at) "
+                        "values('file', ?, '', ?, 'done', ?, ?)", (copy.name, copy.name, f"Processed_picture/{copy.name}", time.time())).lastrowid
+    old = time.time() - 31 * 86400
+    os.utime(moved, (old, old))
+    captcha_archive.prune(st.db, st.settings, st.data)
+    assert not moved.exists()
+    assert st.db.query("select picture from ocr_jobs where id=?", (jid,))[0]["picture"] is None
