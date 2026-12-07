@@ -9,7 +9,10 @@ import asyncio
 import json
 import re
 import logging
+import os
+import tempfile
 import time
+from pathlib import Path
 
 import httpx
 
@@ -19,6 +22,9 @@ from .util import extract_urls, fmt_bytes
 
 log = logging.getLogger("viddown.telegram")
 API = "https://api.telegram.org/bot{token}/{method}"
+FILE_API = "https://api.telegram.org/file/bot{token}/{path}"
+OCR_MAX_BYTES = 20 * 1024 * 1024        # víc bot přes getFile nestáhne
+OCR_REPLY_CHARS = 3800                  # přečtený text v odpovědi (zpráva má nejvýš 4096 znaků)
 
 
 class TelegramBot:
@@ -255,6 +261,15 @@ class TelegramBot:
             return
         if not self.sender_ok(msg["chat"], msg.get("from")):                 # skupina: jen povolení uživatelé
             return
+        if self._ocr_image(msg):                                            # obrázek jde do OCR (popisek není odpověď na captchu)
+            await self._ocr_receive(msg, chat)
+            caption = msg.get("caption") or ""
+            if not extract_urls(caption) and not any(e.get("type") == "text_link" for e in msg.get("caption_entities") or []):
+                return
+            msg = {**msg, "entities": msg.get("caption_entities") or []}       # odkaz v popisku se zpracuje jako dřív
+            urls = self._msg_urls(msg, caption)
+            await self._add_urls(chat, msg, urls)
+            return
         text = msg.get("text") or msg.get("caption") or ""
         if await self._captcha_answer(msg, text):                            # odpověď na captchu Keep2Share (viz _captcha_answer)
             return
@@ -280,19 +295,120 @@ class TelegramBot:
             res = await asyncio.to_thread(self.engines.update_all)
             await self.send("\n".join(f"{n}: {r.get('status')} {r.get('version') or ''}" for n, r in res.items()))
             return
-        urls = extract_urls(text)
-        for ent in msg.get("entities") or []:
-            if ent.get("type") == "text_link" and ent.get("url") not in urls and str(ent.get("url") or "").lower().startswith(("http://", "https://")):
-                urls.append(ent["url"])
+        urls = self._msg_urls(msg, text)
         if not urls:
             await self.send(t(L, "no_url"))
             return
+        await self._add_urls(chat, msg, urls)
+
+    @staticmethod
+    def _msg_urls(msg: dict, text: str) -> list[str]:
+        urls = extract_urls(text)
+        for ent in (msg.get("entities") or []) + (msg.get("caption_entities") or []):
+            if ent.get("type") == "text_link" and ent.get("url") not in urls and str(ent.get("url") or "").lower().startswith(("http://", "https://")):
+                urls.append(ent["url"])
+        return urls
+
+    async def _add_urls(self, chat: str, msg: dict, urls: list[str]) -> None:
+        L = self.lang()
         for url in urls:
             m = await self.call("sendMessage", chat_id=chat, text=f"{url}\n{t(L, 'probing')}",
                                 reply_to_message_id=msg["message_id"], disable_web_page_preview=True)
             jid, new = self.runner.add(url, source="telegram", tg_chat=chat, tg_msg=str(m["message_id"]))
             if not new:
                 await self.edit(chat, m["message_id"], f"{url}\n{t(L, 'already')}")
+
+    # ------------------------------------------------------------ OCR obrázků
+    @staticmethod
+    def _ocr_image(msg: dict) -> dict | None:
+        """Obrázek ve zprávě: největší verze fotky, nebo soubor typu image/*. Vrací {file_id, file_unique_id, file_size}."""
+        photos = [p for p in msg.get("photo") or [] if isinstance(p, dict) and p.get("file_id")]
+        if photos:
+            return max(photos, key=lambda p: (p.get("width") or 0) * (p.get("height") or 0) or p.get("file_size") or 0)
+        doc = msg.get("document") or {}
+        if doc.get("file_id") and str(doc.get("mime_type") or "").lower().startswith("image/"):
+            return doc
+        return None
+
+    def _ocr_title(self, msg: dict) -> str:
+        cap = msg.get("caption") or ""
+        for u in extract_urls(cap):
+            cap = cap.replace(u, " ")
+        cap = " ".join(cap.split())
+        if cap:
+            return cap[:200]
+        when = time.localtime(msg.get("date") or time.time())
+        return "Telegram " + time.strftime("%d. %m. %Y %H:%M", when)
+
+    async def _ocr_receive(self, msg: dict, chat: str) -> None:
+        """Stáhne obrázek ze zprávy a zařadí ho do fronty OCR. Odpověď bota se po přečtení upraví na výsledek."""
+        from . import ocrjobs
+        L = self.lang()
+        img = self._ocr_image(msg) or {}
+        st = getattr(self, "app", None)
+        reply = {"reply_to_message_id": msg["message_id"]}
+        if not self.settings.get("ocr_telegram", True) or st is None:
+            await self.send(t(L, "ocr_off"), chat, **reply)
+            return
+        if int(img.get("file_size") or 0) > OCR_MAX_BYTES:
+            await self.send(t(L, "ocr_too_big"), chat, **reply)
+            return
+        m = await self.send(t(L, "ocr_receiving"), chat, **reply)
+        if not m:
+            return
+        mid = m["message_id"]
+        tmpdir = ocrjobs.pictures_dir(st.data)
+        tmpdir.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(prefix="tg-", suffix=".img", dir=tmpdir)
+        tmp = Path(name)
+        try:
+            os.close(fd)
+            try:
+                info = await self.call("getFile", file_id=img["file_id"])
+                if int(info.get("file_size") or 0) > OCR_MAX_BYTES or not info.get("file_path"):
+                    raise RuntimeError(t(L, "ocr_too_big"))
+                r = await self._client.get(FILE_API.format(token=self._token, path=info["file_path"]), timeout=60)
+                if r.status_code != 200 or not r.content or len(r.content) > OCR_MAX_BYTES:
+                    raise RuntimeError(f"HTTP {r.status_code}")
+                await asyncio.to_thread(tmp.write_bytes, r.content)
+            except Exception as e:  # noqa: BLE001
+                log.warning("OCR obrázek z Telegramu: %s", e)
+                await self.edit(chat, mid, t(L, "ocr_failed", err=str(e)[:200]))
+                return
+            res = await asyncio.to_thread(ocrjobs.add_telegram, st, tmp, chat, mid, img.get("file_unique_id") or "", self._ocr_title(msg))
+        finally:
+            tmp.unlink(missing_ok=True)
+        if res["result"] == "ok":
+            await self.edit(chat, mid, t(L, "ocr_queued", id=res["id"], pos=res["position"] or 1))
+        elif res["result"] == "dup":
+            await self.edit(chat, mid, t(L, "ocr_dup"))
+        else:
+            await self.edit(chat, mid, t(L, "ocr_failed", err=t(L, "ocr_bad_image")))
+
+    async def on_ocr_finished(self, row: dict) -> None:
+        """Volá worker OCR po dokončení záznamu z Telegramu: odpověď bota se upraví na přečtený text (nebo chybu)."""
+        from . import ocrjobs
+        target = ocrjobs.telegram_target(row)
+        if not target or self.state != "ok" or target[0] != self.chat():
+            return
+        L = self.lang()
+        if row["state"] == "done":
+            if not self.settings.get("ocr_telegram_reply", True):
+                body = t(L, "ocr_done_short", id=row["id"])
+            else:
+                text = (row.get("text") or "").strip()
+                if not text:
+                    body = t(L, "ocr_empty", id=row["id"])
+                else:
+                    conf = row.get("confidence")
+                    more = len(text) > OCR_REPLY_CHARS
+                    body = t(L, "ocr_done", id=row["id"], conf=f"{conf:.0f}" if isinstance(conf, (int, float)) else "?") \
+                        + "\n\n" + text[:OCR_REPLY_CHARS] + ("\n…" + t(L, "ocr_cut") if more else "")
+        elif row["state"] == "cancelled":
+            body = t(L, "ocr_cancelled", id=row["id"])
+        else:
+            body = t(L, "ocr_failed", err=(row.get("error") or "")[:200])
+        await self.edit(target[0], target[1], body)
 
     # ------------------------------------------------------------ aktualizace aplikace
     async def _app_status(self, check: bool = True) -> None:

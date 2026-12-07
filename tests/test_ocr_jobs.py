@@ -82,7 +82,7 @@ def test_enqueue_png_converted(st, monkeypatch):
     iid = add_item(st, thumb=PNG, name="2.png")
     seen = {}
 
-    def to_jpg(ff, src, dest):
+    def to_jpg(ff, src, dest, max_width=1920):
         seen["src"] = src.name
         dest.write_bytes(JPEG)
         return True
@@ -394,9 +394,9 @@ def test_row_is_preparing_while_picture_is_stored_and_failure_leaves_nothing(st,
     seen = []
     real = ocrjobs._store_picture
 
-    def spy(st_, src, jid):
+    def spy(st_, src, jid, kind=None):
         seen.append((st_.db.query("select state, picture from ocr_jobs where id=?", (jid,))[0], ocrjobs.queue_list(st_.db)))
-        return real(st_, src, jid)
+        return real(st_, src, jid, kind)
     monkeypatch.setattr(ocrjobs, "_store_picture", spy)
     assert ocrjobs.enqueue(st, [{"kind": "catalog", "ref": iid}])["added"] == 1
     assert seen[0][0]["state"] == "preparing" and seen[0][0]["picture"] is None and seen[0][1] == []
@@ -418,9 +418,9 @@ def test_enqueue_same_source_during_preparing_is_skipped(st, monkeypatch):
     real = ocrjobs._store_picture
     inner = {}
 
-    def slow(st_, src, jid):
+    def slow(st_, src, jid, kind=None):
         inner["r"] = ocrjobs.enqueue(st_, [{"kind": "catalog", "ref": iid}])
-        return real(st_, src, jid)
+        return real(st_, src, jid, kind)
     monkeypatch.setattr(ocrjobs, "_store_picture", slow)
     assert ocrjobs.enqueue(st, [{"kind": "catalog", "ref": iid}])["added"] == 1
     assert (inner["r"]["added"], inner["r"]["skipped"]) == (0, 1)

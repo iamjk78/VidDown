@@ -10,6 +10,8 @@ Formáty `ref` podle druhu zdroje:
 - `queue`, `history`: id úlohy (`jobs.id`); obrázek z mezipaměti miniatur nebo stažený z `thumb_url`.
 - `subs`: `<id odběru>:<id nebo adresa položky>`, položka se hledá mezi čekajícími položkami odběru (`subscriptions.pending`,
   klíče `id` a `url`); obrázek se stáhne z `thumb_url`, a to jen z veřejné adresy (`netsafe.host_ok`).
+- `telegram`: `<id chatu>:<id odpovědi bota>:<file_unique_id>`; obrázek poslaný botovi (add_telegram, ne přes enqueue ani API).
+  Po dokončení čtení worker zavolá `st.bot.on_ocr_finished(row)` a bot upraví svou odpověď na přečtený text.
 - `file`: absolutní cesta k obrázku na serveru. Jen pro správce serveru (API ji klientovi z prohlížeče nenabízí);
   přijímá se jen existující běžný soubor s příponou obrázku.
 Kopie obrázku je vždy `<data>/ocr/pictures/<id záznamu>.jpg`; cestám od klienta se nevěří (kromě druhu `file`).
@@ -42,6 +44,9 @@ PICTURE_NAME = re.compile(r"^\d+\.jpg$")
 HISTORY_SCAN_CAP = 20000                          # nejvíc řádků, které se při hledání textu probírají v Pythonu
 PICTURE_MAX_WIDTH = 1920                          # širší obrázky se při ukládání zmenší
 PICTURE_MAX_BYTES = 2 * 1024 * 1024               # větší soubory se při ukládání překódují
+TELEGRAM = "telegram"                             # druh zdroje pro obrázky z Telegramu (mimo KINDS: přes API ani enqueue nejde)
+PHOTO_MAX_WIDTH = 3000                            # vyfocený text potřebuje víc detailu než miniatury
+PHOTO_MAX_BYTES = 4 * 1024 * 1024
 PREPARING_STALE = 300.0                           # po této době (s) se zapomenutý řádek `preparing` při startu workeru smaže
 IDLE = 5.0                                        # pauza (s), když není co dělat nebo chybí tesseract
 
@@ -94,27 +99,32 @@ def _jpeg_width(path: Path) -> int | None:
     return None
 
 
-def _needs_reencode(src: Path) -> bool:
-    """Ne-JPEG, soubor nad PICTURE_MAX_BYTES nebo JPEG širší než PICTURE_MAX_WIDTH."""
+def _limits(kind: str | None) -> tuple[int, int]:
+    """(nejvyšší šířka, nejvyšší velikost) uloženého obrázku podle druhu zdroje."""
+    return (PHOTO_MAX_WIDTH, PHOTO_MAX_BYTES) if kind == TELEGRAM else (PICTURE_MAX_WIDTH, PICTURE_MAX_BYTES)
+
+
+def _needs_reencode(src: Path, max_width: int = PICTURE_MAX_WIDTH, max_bytes: int = PICTURE_MAX_BYTES) -> bool:
+    """Ne-JPEG, soubor nad max_bytes nebo JPEG širší než max_width."""
     if not _is_jpeg(src):
         return True
     try:
-        if src.stat().st_size > PICTURE_MAX_BYTES:
+        if src.stat().st_size > max_bytes:
             return True
     except OSError:
         return True
     w = _jpeg_width(src)
-    return w is not None and w > PICTURE_MAX_WIDTH
+    return w is not None and w > max_width
 
 
-def _reencode(ffmpeg: str | None, src: Path, dest: Path) -> bool:
-    """ffmpeg: JPEG nejvýš PICTURE_MAX_WIDTH px široký (menší se nezvětšují), kvalita -q:v 3."""
+def _reencode(ffmpeg: str | None, src: Path, dest: Path, max_width: int = PICTURE_MAX_WIDTH) -> bool:
+    """ffmpeg: JPEG nejvýš max_width px široký (menší se nezvětšují), kvalita -q:v 3."""
     if not ffmpeg:
         return False
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
     try:
         r = subprocess.run([ffmpeg, "-y", "-v", "error", "-i", str(src), "-frames:v", "1",
-                            "-vf", f"scale='min(iw,{PICTURE_MAX_WIDTH})':-2", "-q:v", "3", str(dest)],
+                            "-vf", f"scale='min(iw,{max_width})':-2", "-q:v", "3", str(dest)],
                            capture_output=True, timeout=60, creationflags=flags)
     except (OSError, subprocess.SubprocessError) as e:
         log.debug("ffmpeg %s: %s", src, e)
@@ -122,9 +132,11 @@ def _reencode(ffmpeg: str | None, src: Path, dest: Path) -> bool:
     return r.returncode == 0 and dest.is_file() and dest.stat().st_size > 0
 
 
-def _store_picture(st, src: Path, job_id: int) -> str | None:
+def _store_picture(st, src: Path, job_id: int, kind: str | None = None) -> str | None:
     """Uloží obrázek do pictures_dir jako `<id>.jpg`: malý JPEG se zkopíruje, ostatní formáty, soubory nad 2 MB a šířky nad
-    1920 px se přes ffmpeg překódují (zmenší). Bez ffmpeg se JPEG zkopíruje, jiné formáty selžou. Vrací název, nebo None."""
+    1920 px (u fotek z Telegramu 4 MB a 3000 px) se přes ffmpeg překódují (zmenší). Bez ffmpeg se JPEG zkopíruje, jiné formáty
+    selžou. Vrací název, nebo None."""
+    max_w, max_b = _limits(kind)
     folder = pictures_dir(st.data)
     folder.mkdir(parents=True, exist_ok=True)
     final = folder / f"{job_id}.jpg"
@@ -132,8 +144,8 @@ def _store_picture(st, src: Path, job_id: int) -> str | None:
     try:
         jpeg = _is_jpeg(src)
         done = False
-        if _needs_reencode(src):
-            done = _reencode(_ffmpeg(st), src, tmp)
+        if _needs_reencode(src, max_w, max_b):
+            done = _reencode(_ffmpeg(st), src, tmp, max_w)
             if not done and not jpeg:
                 return None
             if not done:
@@ -270,7 +282,7 @@ def _add_with_picture(st, kind: str, ref: str, title: str, key: str, src: Path) 
     if job_id is None:
         return "dup"
     try:
-        name = _store_picture(st, src, job_id)
+        name = _store_picture(st, src, job_id, kind)
         if name:
             with st.db.conn() as c:
                 if c.execute("update ocr_jobs set picture=?, state='queued' where id=? and state='preparing'", (name, job_id)).rowcount:
@@ -342,6 +354,39 @@ def enqueue(st, items: list[dict]) -> dict:
             if tmp is not None:
                 tmp.unlink(missing_ok=True)
     return {"added": added, "skipped": skipped, "errors": errors}
+
+
+def add_telegram(st, src: Path, chat: str, msg_id: int, file_uid: str, title: str) -> dict:
+    """Zařadí obrázek poslaný botovi. `msg_id` je odpověď bota, kterou po přečtení upraví na výsledek.
+    Vrací {result: "ok" | "dup" | "fail", id, position}; „dup“ = stejný obrázek (file_unique_id) už čeká nebo se čte."""
+    uid = str(file_uid or "").strip()
+    if not uid or ":" in uid:
+        return {"result": "fail", "id": None, "position": None}
+    dup = st.db.query("select 1 from ocr_jobs where source_kind=? and source_ref like ? escape '\\' "
+                      "and state in ('preparing','queued','running') limit 1",
+                      (TELEGRAM, "%:" + uid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")))
+    if dup:
+        return {"result": "dup", "id": None, "position": None}
+    ref = f"{chat}:{int(msg_id)}:{uid}"
+    res = _add_with_picture(st, TELEGRAM, ref, (title or "").strip()[:200], TELEGRAM, src)
+    if res != "ok":
+        return {"result": res, "id": None, "position": None}
+    row = st.db.query("select id from ocr_jobs where source_kind=? and source_ref=? order by id desc limit 1", (TELEGRAM, ref))
+    jid = row[0]["id"] if row else None
+    pos = st.db.query("select count(*) n from ocr_jobs where state in ('queued','running') and id<=?", (jid or 0,))[0]["n"] if jid else None
+    return {"result": "ok", "id": jid, "position": pos}
+
+
+def telegram_target(row: dict) -> tuple[str, int] | None:
+    """(chat, id odpovědi bota) ze záznamu druhu telegram, jinak None."""
+    if (row or {}).get("source_kind") != TELEGRAM:
+        return None
+    chat, _, rest = str(row.get("source_ref") or "").partition(":")
+    mid, _, _uid = rest.partition(":")
+    try:
+        return (chat, int(mid)) if chat else None
+    except ValueError:
+        return None
 
 
 def current(st) -> dict:
@@ -564,10 +609,26 @@ class OcrWorker:
             log.exception("OCR: položka %s", job["id"])
             await asyncio.to_thread(self._fail, job["id"], f"čtení selhalo: {e}")
         finally:
+            await self._notify(job["id"])
             try:
                 await asyncio.to_thread(prune, self.st)
             except Exception:  # noqa: BLE001
                 log.exception("OCR: úklid historie")
+
+    async def _notify(self, job_id: int) -> None:
+        """Dokončený záznam ohlásí botovi (Telegram upraví svou odpověď na výsledek). Chyba oznámení čtení neovlivní."""
+        bot = getattr(self.st, "bot", None)
+        hook = getattr(bot, "on_ocr_finished", None)
+        if hook is None:
+            return
+        try:
+            rows = await asyncio.to_thread(self.st.db.query, "select * from ocr_jobs where id=?", (job_id,))
+            if rows and rows[0]["source_kind"] == TELEGRAM and rows[0]["state"] in FINISHED:
+                await hook(rows[0])
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("OCR: oznámení záznamu %s", job_id)
 
     async def run(self, stop: asyncio.Event) -> None:
         db = self.st.db

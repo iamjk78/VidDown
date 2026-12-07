@@ -171,7 +171,7 @@
     if (j.state === 'failed' || j.state === 'cancelled') acts.push(`<button class="btn sm" data-ocrretry="${j.id}">${T('Zopakovat', 'Retry')}</button>`);
     acts.push(`<button class="btn sm danger" data-ocrdel="${j.id}">${T('Smazat', 'Delete')}</button>`);
     return `<div class="ocr-row top" data-ocrid="${j.id}">${thumb(urlOf(j))}
-      <div class="grow"><div class="row gap8 wrap"><span class="b5 ocr-ttl" title="${esc(j.title || '')}">${esc(j.title || j.source_ref || '')}</span>${stBadge(j)}
+      <div class="grow"><div class="row gap8 wrap"><span class="b5 ocr-ttl" title="${esc(j.title || '')}">${esc(j.title || j.source_ref || '')}</span>${stBadge(j)}${j.source_kind === 'telegram' ? '<span class="badge b-n">Telegram</span>' : ''}
         <span class="fs12 ${low ? 'ocr-low' : 't2'}" title="${low ? T('Nízká jistota čtení', 'Low reading confidence') : ''}">${T('jistota', 'confidence')} ${conf(j.confidence)}${low ? ' ⚠' : ''}</span></div>
         <div class="t2 fs11" style="margin:2px 0 6px">${fmtDate(j.finished_at)}${j.variant ? ` · <span class="muted">${esc(j.variant)}</span>` : ''}</div>${body}</div>
       <div class="col gap6 ocr-acts">${acts.join('')}</div></div>`;
@@ -252,6 +252,10 @@
         <button class="toggle ${v.ocr_variants !== false ? 'on' : ''}" id="ocrvar" aria-label="variants"></button></div>
       <div class="row gap12 wrap"><div class="grow"><h3>${T('Počet oprav pro pravidlo', 'Corrections per rule')}</h3><div class="t2 fs12">${T('Kolik shodných oprav aktivuje pravidlo záměny (2–5).', 'How many matching corrections activate a rule (2–5).')}</div></div>
         <input class="input sm" type="number" min="2" max="5" id="ocrhits" value="${+v.ocr_rule_hits || 2}" style="width:90px"></div>
+      <div class="row gap12 wrap"><div class="grow"><h3>${T('Přijímat obrázky z Telegramu', 'Accept pictures from Telegram')}</h3><div class="t2 fs12">${T('Obrázek poslaný botovi se zařadí do fronty OCR.', 'A picture sent to the bot is added to the OCR queue.')}</div></div>
+        <button class="toggle ${v.ocr_telegram !== false ? 'on' : ''}" id="ocrtg" aria-label="telegram"></button></div>
+      <div class="row gap12 wrap"><div class="grow"><h3>${T('Poslat přečtený text do Telegramu', 'Send the read text to Telegram')}</h3><div class="t2 fs12">${T('Bot po přečtení upraví svou odpověď na přečtený text a jistotu. Vypnuto: jen oznámí, že je výsledek v historii.', 'After reading, the bot edits its reply to show the text and confidence. Off: it only says the result is in the history.')}</div></div>
+        <button class="toggle ${v.ocr_telegram_reply !== false ? 'on' : ''}" id="ocrtgr" aria-label="telegram reply"></button></div>
     </div>`;
     const save = async (k, val) => {
       const r = await act(() => api('/api/settings', { method: 'PUT', body: { [k]: val } }), T('Uloženo', 'Saved'));
@@ -265,6 +269,8 @@
       else if (t.id === 'ocrhits') save('ocr_rule_hits', Math.min(5, Math.max(2, Math.round(+t.value) || 2)));
     };
     $('#ocrvar', host).onclick = () => save('ocr_variants', !(((App.settings.values || {}).ocr_variants) !== false));
+    $('#ocrtg', host).onclick = () => save('ocr_telegram', !(((App.settings.values || {}).ocr_telegram) !== false));
+    $('#ocrtgr', host).onclick = () => save('ocr_telegram_reply', !(((App.settings.values || {}).ocr_telegram_reply) !== false));
   }
 
   /* ------------------------------------------------------------ vstupy pro app.js */

@@ -136,6 +136,8 @@ DEFAULTS: dict = {
     "ocr_history_max": 1000,                # nejvýš tolik dokončených záznamů v historii OCR (50–5000); starší se mažou i s obrázky
     "ocr_variants": True,                   # zkoušet orientace (0/90/270°) a předzpracování obrázku a vybrat nejjistější čtení
     "ocr_rule_hits": 2,                     # kolik shodných ručních oprav aktivuje pravidlo záměny (2–5)
+    "ocr_telegram": True,                   # obrázek poslaný Telegram botovi se zařadí do fronty OCR
+    "ocr_telegram_reply": True,             # po přečtení bot pošle přečtený text zpět (jinak jen odkaz na historii)
     "catalog_slow_browser": True,           # u webů bez podpory yt-dlp zjišťovat podrobnosti i prohlížečem (až nakonec)
     # aktualizace aplikace zevnitř (PLAN.md kap. 18)
     "app_update_repo": "iamjk78/VidDown",    # GitHub repozitář s vydáními (vlastník/název)
