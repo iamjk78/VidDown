@@ -272,6 +272,18 @@ create table ocr_profiles (
 );
 """
 
+CAPTCHA_ARCHIVE_V14 = """
+create table if not exists captcha_archive(
+    id integer primary key autoincrement,
+    job_id integer,                 -- číslo položky Keep2Share, pro kterou se captcha poslala
+    created_at real not null,
+    sent integer not null default 0,  -- 1 = Telegram ji přijal; 0 = uloženo, ale neodesláno
+    path text not null,             -- celá cesta k souboru (jen obrázek, text odpovědi se neukládá)
+    size integer not null default 0
+);
+create index if not exists captcha_archive_created on captcha_archive(created_at);
+"""
+
 MIGRATIONS: list[tuple[int, object]] = [
     (1, SCHEMA),   # základní schéma (VidDown 0.1.0)
     (2, SUBSCRIPTIONS_V2),   # odběry
@@ -286,6 +298,7 @@ MIGRATIONS: list[tuple[int, object]] = [
     (11, CATALOG_CHOOSE_V11),  # katalog: zdroj se seznamem playlistů
     (12, CATALOG_OCR_V12),     # katalog: text v miniaturách (OCR)
     (13, OCR_MENU_V13),        # menu OCR: fronta, historie, opravy, pravidla, profily variant
+    (14, CAPTCHA_ARCHIVE_V14),  # archiv captch Keep2Share (obrázky, bez textu odpovědi)
 ]
 
 

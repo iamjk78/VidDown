@@ -136,6 +136,10 @@ DEFAULTS: dict = {
     "ocr_history_max": 1000,                # nejvýš tolik dokončených záznamů v historii OCR (50–5000); starší se mažou i s obrázky
     "ocr_variants": True,                   # zkoušet orientace (0/90/270°) a předzpracování obrázku a vybrat nejjistější čtení
     "ocr_rule_hits": 2,                     # kolik shodných ručních oprav aktivuje pravidlo záměny (2–5)
+    "captcha_archive": True,                # ukládat captchy Keep2Share do archivu (před odesláním do Telegramu)
+    "captcha_archive_days": 30,             # archiv captch: starší obrázky se mažou (1–3650 dní)
+    "path_to_picture": "",                  # celá cesta k nejnovějšímu obrázku captchy (zapisuje se automaticky)
+    "text_code": "",                        # text z captchy napsaný v aplikaci (přepisuje se každým novým zápisem)
     "ocr_telegram": True,                   # obrázek poslaný Telegram botovi se zařadí do fronty OCR
     "ocr_telegram_reply": True,             # po přečtení bot pošle přečtený text zpět (jinak jen odkaz na historii)
     "catalog_slow_browser": True,           # u webů bez podpory yt-dlp zjišťovat podrobnosti i prohlížečem (až nakonec)
@@ -372,6 +376,8 @@ class Settings:
                     raise ValueError("ocr_history_max must be 50-5000")
                 if k == "ocr_rule_hits" and not 2 <= val <= 5:
                     raise ValueError("ocr_rule_hits must be 2-5")
+                if k == "captcha_archive_days" and not 1 <= val <= 3650:
+                    raise ValueError("captcha_archive_days must be 1-3650")
                 current[k] = val
             tmp = self.path.with_suffix(".tmp")
             with open(tmp, "w", encoding="utf-8") as f:                 # fsync: po výpadku proudu nezůstane prázdný soubor

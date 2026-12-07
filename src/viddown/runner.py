@@ -17,7 +17,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import cpu, schedule, subscriptions, thumbs
+from . import captcha_archive, cpu, schedule, subscriptions, thumbs
 from .config import Settings
 from .db import ACTIVE, DB
 from .i18n import t
@@ -834,7 +834,8 @@ class Runner:
             except k2s.K2SError as e:
                 log.info("úloha %s: captchu nejde získat (%s)", jid, e.kind)
                 return None, None
-            pend = {"ch": ch, "img": img, "fut": asyncio.get_running_loop().create_future(), "sent": False}
+            rid = captcha_archive.save(self.db, self.settings, self.data, jid, img)
+            pend = {"ch": ch, "img": img, "fut": asyncio.get_running_loop().create_future(), "sent": False, "arch": rid}
             self.k2s_pending[jid] = pend
             self.k2s_waiters[jid] = pend["fut"]
         if not pend["sent"]:                                                  # odeslání selhalo: zkusí se znovu jen tato captcha
@@ -842,6 +843,7 @@ class Runner:
             try:
                 await self.captcha_sender(jid, pend["img"])
                 pend["sent"] = True
+                captcha_archive.mark_sent(self.db, pend.get("arch"))
             except Exception as e:  # noqa: BLE001 – Telegram není připojen nebo odeslání selhalo: počká se
                 log.warning("úloha %s: captchu nejde poslat do Telegramu: %s", jid, e)
                 return None, None

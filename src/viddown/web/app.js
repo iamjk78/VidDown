@@ -1119,6 +1119,8 @@ const SECTIONS = () => [
     { k: 'telegram_user_ids', type: 'text', w: 220, label: ['ID uživatelů ve skupině', 'User IDs in a group'], hint: ['Jen pro skupinový chat: ID uživatelů (čárkami), kteří smějí bota ovládat. Prázdné = skupina se ignoruje.', 'Group chats only: IDs (comma separated) allowed to control the bot. Empty = the group is ignored.'] },
     { k: 'telegram_after_probe', type: 'seg', opts: [['download', ['Stáhnout hned', 'Download now']], ['ask', ['Zeptat se', 'Ask']]], label: ['Po kontrole URL', 'After URL check'] },
     { k: 'telegram_notify', type: 'seg', opts: [['errors', ['Jen chyby', 'Errors only']], ['all', ['Vše', 'All']]], label: ['Oznámení', 'Notifications'] },
+    { k: 'captcha_archive', type: 'toggle', label: ['Archivovat captchy Keep2Share', 'Archive Keep2Share captchas'], hint: ['Obrázek se uloží do složky captcha dřív, než se pošle do Telegramu', 'The picture is saved to the captcha folder before it is sent to Telegram'] },
+    { k: 'captcha_archive_days', type: 'number', min: 1, max: 3650, suffix: LANG === 'cs' ? 'dní' : 'days', w: 100, label: ['Uchovat captchy', 'Keep captchas'], hint: ['Starší obrázky se automaticky smažou', 'Older pictures are deleted automatically'] },
   ] },
   { icon: 'palette', title: ['Vzhled a jazyk', 'Appearance and language'], col: 1, fields: [
     { k: 'language', type: 'seg', opts: [['cs', 'Čeština'], ['en', 'English']], label: ['Jazyk', 'Language'] },
@@ -1275,6 +1277,7 @@ function renderSettings() {
    <div class="sgrid"><div class="scol">${secs.map(card).join('')}</div><div class="scol"></div></div>`;
   bindSettings($('#main'));
   balanceCols($('#main'));
+  if (!q && gid === 'net') { $('#main').insertAdjacentHTML('beforeend', '<div class="card sect" id="capArch" style="margin-top:16px"></div>'); if (window.capArchMount) window.capArchMount($('#capArch')); }
   const sq = $('#setq');
   const setQuery = v => { App.setQ = v; const keep = sq.selectionStart; renderSettings(); const n = $('#setq'); n.focus(); n.setSelectionRange(keep, keep); };
   sq.oninput = () => { clearTimeout(App.setQt); App.setQt = setTimeout(() => setQuery(sq.value), 200); };

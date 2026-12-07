@@ -1,0 +1,246 @@
+"""Archiv captch Keep2Share: uložení před odesláním, retence, mazání, path_to_picture, ZIP a API."""
+import asyncio
+import io
+import time
+import zipfile
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from viddown import captcha_archive, server_captcha
+from viddown.config import Settings
+from viddown.db import DB
+
+PNG = b"\x89PNG\r\n\x1a\n" + b"c" * 300
+
+
+class St:
+    def __init__(self, data):
+        self.data = data
+        self.db = DB(data / "viddown.db")
+        self.settings = Settings()
+        self.settings.update({"captcha_archive": True, "captcha_archive_days": 30})
+
+
+@pytest.fixture
+def st(data):
+    return St(data)
+
+
+def rows(st):
+    return st.db.query("select * from captcha_archive order by id")
+
+
+def test_default_is_on_with_30_days_and_path_key_exists():
+    from viddown.config import DEFAULTS
+    assert DEFAULTS["captcha_archive"] is True
+    assert DEFAULTS["captcha_archive_days"] == 30
+    assert "path_to_picture" in DEFAULTS
+
+
+def test_save_writes_file_before_send_and_sets_path_to_picture(st):
+    rid = captcha_archive.save(st.db, st.settings, st.data, 7, PNG)
+    r = rows(st)[0]
+    assert r["id"] == rid and r["job_id"] == 7 and r["sent"] == 0 and r["size"] == len(PNG)
+    assert (st.data / "captcha").resolve() in Path(r["path"]).resolve().parents
+    assert open(r["path"], "rb").read() == PNG
+    assert st.settings.get("path_to_picture") == r["path"]
+    captcha_archive.mark_sent(st.db, rid)
+    assert rows(st)[0]["sent"] == 1
+
+
+def test_no_answer_text_is_stored(st):
+    captcha_archive.save(st.db, st.settings, st.data, 7, PNG)
+    cols = {c["name"] for c in st.db.query("pragma table_info(captcha_archive)")}
+    assert cols == {"id", "job_id", "created_at", "sent", "path", "size"}      # žádný sloupec pro text odpovědi
+
+
+def test_switched_off_saves_nothing(st):
+    st.settings.update({"captcha_archive": False})
+    assert captcha_archive.save(st.db, st.settings, st.data, 7, PNG) is None
+    assert rows(st) == [] and not (st.data / "captcha").exists()
+
+
+def test_save_error_does_not_raise(st, monkeypatch):
+    def boom(*a, **k):
+        raise OSError("disk")
+    monkeypatch.setattr(captcha_archive.os, "replace", boom)
+    assert captcha_archive.save(st.db, st.settings, st.data, 7, PNG) is None
+
+
+def test_prune_removes_files_older_than_days_and_updates_latest(st):
+    old = captcha_archive.save(st.db, st.settings, st.data, 1, PNG)
+    new = captcha_archive.save(st.db, st.settings, st.data, 2, PNG)
+    with st.db.conn() as c:
+        c.execute("update captcha_archive set created_at=? where id=?", (time.time() - 31 * 86400, old))
+    oldpath = next(r["path"] for r in rows(st) if r["id"] == old)
+    assert captcha_archive.prune(st.db, st.settings, st.data) == 1
+    assert not Path(oldpath).exists()
+    assert [r["id"] for r in rows(st)] == [new]
+    assert st.settings.get("path_to_picture") == rows(st)[0]["path"]
+
+
+def test_delete_selected_and_all_keep_path_to_picture_in_sync(st):
+    ids = [captcha_archive.save(st.db, st.settings, st.data, i, PNG) for i in (1, 2, 3)]
+    paths = {r["id"]: r["path"] for r in rows(st)}
+    assert captcha_archive.delete(st.db, st.data, st.settings, [ids[2]]) == 1
+    assert st.settings.get("path_to_picture") == paths[ids[1]]              # nejnovější zbývající
+    assert captcha_archive.delete(st.db, st.data, st.settings, None, True) == 2
+    assert rows(st) == [] and st.settings.get("path_to_picture") == ""
+    assert not any(Path(p).exists() for p in paths.values())
+
+
+def test_delete_never_touches_files_outside_archive(st, tmp_path):
+    outside = tmp_path / "cizi.png"
+    outside.write_bytes(b"x")
+    with st.db.conn() as c:
+        rid = c.execute("insert into captcha_archive(job_id, created_at, sent, path, size) values(1, ?, 0, ?, 1)",
+                        (time.time(), str(outside))).lastrowid
+    captcha_archive.delete(st.db, st.data, st.settings, [rid])
+    assert outside.exists()
+
+
+def test_zip_contains_only_selected_pictures(st):
+    a = captcha_archive.save(st.db, st.settings, st.data, 1, PNG)
+    b = captcha_archive.save(st.db, st.settings, st.data, 2, PNG + b"2")
+    z = zipfile.ZipFile(io.BytesIO(captcha_archive.zip_bytes(st.db, st.data, [b])))
+    names = z.namelist()
+    assert len(names) == 1 and z.read(names[0]) == PNG + b"2"
+
+
+@pytest.fixture
+def client(st):
+    app = FastAPI()
+    server_captcha.register(app, st)
+    with TestClient(app) as c:
+        yield c
+
+
+def test_api_list_image_download_delete(st, client):
+    a = captcha_archive.save(st.db, st.settings, st.data, 1, PNG)
+    b = captcha_archive.save(st.db, st.settings, st.data, 2, PNG + b"2")
+    body = client.get("/api/captcha/archive").json()
+    assert body["total"] == 2 and {x["id"] for x in body["items"]} == {a, b}
+    assert all(set(x) >= {"id", "job_id", "created_at", "sent", "path", "size", "url"} for x in body["items"])
+    img = client.get(f"/api/captcha/archive/{a}/image")
+    assert img.status_code == 200 and img.headers["content-type"] == "image/png" and img.content == PNG
+    z = client.post("/api/captcha/archive/download", json={"ids": [a, b]})
+    assert z.status_code == 200 and len(zipfile.ZipFile(io.BytesIO(z.content)).namelist()) == 2
+    assert client.request("DELETE", "/api/captcha/archive", json={"ids": [a]}).json() == {"deleted": 1}
+    assert client.request("DELETE", "/api/captcha/archive", json={"all": True}).json() == {"deleted": 1}
+    assert client.get("/api/captcha/archive").json()["total"] == 0
+
+
+def test_api_rejects_bad_input(client):
+    assert client.post("/api/captcha/archive/download", json={"ids": []}).status_code == 400
+    assert client.post("/api/captcha/archive/download", json={"ids": ["x"]}).status_code == 400
+    assert client.request("DELETE", "/api/captcha/archive", json={"ids": [True]}).status_code == 400
+    assert client.get("/api/captcha/archive/999/image").status_code == 404
+    assert client.get("/api/captcha/archive/0/image").status_code == 404
+
+
+def test_api_never_serves_path_outside_archive(st, client, tmp_path):
+    outside = tmp_path / "tajne.png"
+    outside.write_bytes(PNG)
+    with st.db.conn() as c:
+        rid = c.execute("insert into captcha_archive(job_id, created_at, sent, path, size) values(1, ?, 0, ?, 1)",
+                        (time.time(), str(outside))).lastrowid
+    assert client.get(f"/api/captcha/archive/{rid}/image").status_code == 404
+
+
+def test_runner_saves_before_sending_and_marks_sent(st, monkeypatch):
+    """Captcha se uloží do archivu dřív, než ji captcha_sender dostane; po úspěšném odeslání se označí jako odeslaná."""
+    from viddown.runner import Runner
+    from viddown import resolvers
+
+    seen = {}
+
+    async def sender(jid, image):
+        seen["files"] = [r["path"] for r in rows(st)]
+        seen["sent_before"] = [r["sent"] for r in rows(st)]
+    r = Runner.__new__(Runner)
+    r.db, r.settings, r.data = st.db, st.settings, st.data
+    r.captcha_sender = sender
+    r.k2s_pending, r.k2s_waiters = {}, {}
+    r.db.update = lambda *a, **k: None
+    client = SimpleNamespace(request_captcha=lambda: "CH1", captcha_image=lambda ch: PNG)
+    job = {"id": 9}
+
+    async def go():
+        # odpověď se nečeká: stačí ověřit, že se captcha uložila a odeslala
+        task = asyncio.create_task(r._k2s_ask_captcha(job, client, SimpleNamespace(check=lambda: None), {"k2s_captcha_minutes": 0}))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+    asyncio.run(go())
+    assert seen["files"] and seen["sent_before"] == [0]               # v okamžiku odeslání už soubor existuje, ještě neoznačen
+    assert rows(st)[0]["sent"] == 1                                   # po odeslání označen
+
+
+class FakeFuture:
+    def __init__(self):
+        self.result = None
+
+    def done(self):
+        return self.result is not None
+
+    def set_result(self, v):
+        self.result = v
+
+
+@pytest.fixture
+def answer_client(st):
+    runner = SimpleNamespace(k2s_waiters={}, answer_captcha=None)
+
+    def answer(jid, text):
+        fut = runner.k2s_waiters.get(jid)
+        if fut is None or fut.done():
+            return False
+        fut.set_result(text)
+        return True
+    runner.answer_captcha = answer
+    st.runner = runner
+    app = FastAPI()
+    server_captcha.register(app, st)
+    with TestClient(app) as c:
+        c.runner = runner
+        yield c
+
+
+def test_text_from_app_is_accepted_as_answer_to_pending_captcha(st, answer_client):
+    fut = FakeFuture()
+    answer_client.runner.k2s_waiters[12] = fut
+    r = answer_client.post("/api/captcha/answer", json={"text": "  AbC12  "}).json()
+    assert r == {"accepted": True, "job_id": 12} and fut.result == "AbC12"
+    assert st.settings.get("text_code") == "AbC12"
+
+
+def test_newer_text_overwrites_text_code(st, answer_client):
+    answer_client.post("/api/captcha/answer", json={"text": "PRVNI"})
+    answer_client.post("/api/captcha/answer", json={"text": "druha9"})
+    assert st.settings.get("text_code") == "druha9"
+
+
+def test_no_pending_captcha_still_saves_text_code(st, answer_client):
+    r = answer_client.post("/api/captcha/answer", json={"text": "xy42"}).json()
+    assert r == {"accepted": False, "job_id": None} and st.settings.get("text_code") == "xy42"
+
+
+def test_newest_pending_captcha_gets_the_answer_and_answered_one_is_skipped(st, answer_client):
+    old, new = FakeFuture(), FakeFuture()
+    answer_client.runner.k2s_waiters.update({3: old, 9: new})
+    answer_client.post("/api/captcha/answer", json={"text": "kod77"})
+    assert new.result == "kod77" and old.result is None
+
+
+def test_invalid_text_is_rejected_and_nothing_is_stored(st, answer_client):
+    st.settings.update({"text_code": "puvodni"})
+    for bad in ["x", "a" * 33, "ab cd", "ahoj!", "", 12, None]:
+        assert answer_client.post("/api/captcha/answer", json={"text": bad}).status_code == 400
+    assert st.settings.get("text_code") == "puvodni"
