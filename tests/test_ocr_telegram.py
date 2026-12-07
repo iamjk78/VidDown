@@ -169,7 +169,7 @@ def test_finished_reply_variants(env):
 def test_worker_notifies_bot_after_reading(env, fake_ocr):
     env.bot.files = {"a": JPEG}
     asyncio.run(env.bot.handle(photo_msg(("a", 500))))
-    asyncio.run(run_until(env.st, lambda: env.st.db.query("select 1 from ocr_jobs where state='done'")))
+    asyncio.run(run_until(env.st, lambda: any("Přečteno" in x for x in edits(env.bot))))
     text = edits(env.bot)[-1]
     assert "Přečteno" in text and "Sleva 50" in text
     assert fake_ocr.rec == [("telegram", "r90+gray")]                       # fotky z Telegramu sdílejí jeden profil
@@ -185,3 +185,90 @@ def test_photos_keep_more_detail_than_thumbnails(tmp_path):
     f.write_bytes(jpeg_of_width(2500))
     assert ocrjobs._needs_reencode(f) is True
     assert ocrjobs._needs_reencode(f, *ocrjobs._limits("telegram")) is False
+
+
+# --- opravy z review ---------------------------------------------------------------------------------------
+def test_cancel_and_delete_of_waiting_picture_are_reported(env):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from viddown import server_ocr
+    env.bot.files = {"a": JPEG, "b": JPEG}
+    asyncio.run(env.bot.handle(photo_msg(("a", 500))))
+    asyncio.run(env.bot.handle(photo_msg(("b", 500))))
+    ids = [r["id"] for r in env.st.db.query("select id from ocr_jobs order by id")]
+    app = FastAPI()
+    server_ocr.register(app, env.st)
+    with TestClient(app) as c:
+        assert c.post(f"/api/ocr/jobs/{ids[0]}/cancel").status_code == 200
+        assert c.request("DELETE", "/api/ocr/jobs", json={"ids": [ids[1]]}).json()["deleted"] == 1
+    got = [x for x in edits(env.bot) if "zrušeno" in x]
+    assert got == [f"OCR zrušeno (záznam #{ids[0]}).", f"OCR zrušeno (záznam #{ids[1]})."]
+
+
+def test_result_waits_for_bot_to_reconnect(env, monkeypatch):
+    import viddown.telegram as tg
+    monkeypatch.setattr(tg.asyncio, "sleep", _fast_sleep)
+    env.bot.state = "error"
+
+    async def go():
+        task = asyncio.create_task(env.bot.on_ocr_finished(tg_row(env)))
+        await _real_sleep(0.01)
+        assert not edits(env.bot)                                              # bez spojení se nic neposílá
+        env.bot.state = "ok"
+        await asyncio.wait_for(task, 2)
+    asyncio.run(go())
+    assert "Sleva 50" in edits(env.bot)[-1]
+
+
+def test_result_is_dropped_when_bot_is_off(env):
+    env.bot.state = "off"
+    asyncio.run(env.bot.on_ocr_finished(tg_row(env)))
+    assert not edits(env.bot)
+
+
+_real_sleep = asyncio.sleep
+
+
+async def _fast_sleep(sec, *a, **k):
+    await _real_sleep(0.001)
+
+
+def test_store_failure_edits_reply_and_caption_link_still_queued(env, monkeypatch):
+    env.bot.files = {"a": JPEG}
+
+    def boom(*a, **k):
+        raise OSError("disk plný")
+    monkeypatch.setattr(ocrjobs, "add_telegram", boom)
+    asyncio.run(env.bot.handle(photo_msg(("a", 500), caption="https://youtu.be/abc")))
+    assert "disk plný" in edits(env.bot)[0]
+    assert [j["url"] for j in env.st.db.queue()] == ["https://youtu.be/abc"]
+    assert not list(ocrjobs.pictures_dir(env.st.data).glob("tg-*"))
+
+
+def test_off_with_link_in_caption_only_downloads(env):
+    env.st.settings.update({"ocr_telegram": False})
+    asyncio.run(env.bot.handle(photo_msg(("a", 500), caption="https://youtu.be/abc")))
+    assert not any("vypnuté" in (p.get("text") or "") for m, p in env.bot.sent)
+    assert [j["url"] for j in env.st.db.queue()] == ["https://youtu.be/abc"]
+
+
+def test_duplicate_check_is_case_sensitive(env):
+    env.bot.files = {"a": JPEG, "A": JPEG}
+    asyncio.run(env.bot.handle(photo_msg(("a", 500))))
+    asyncio.run(env.bot.handle(photo_msg(("A", 500))))
+    assert env.st.db.query("select count(*) n from ocr_jobs")[0]["n"] == 2
+
+
+def test_worker_start_removes_stale_temp_files(env, fake_ocr):
+    import os
+    import time
+    d = ocrjobs.pictures_dir(env.st.data)
+    d.mkdir(parents=True, exist_ok=True)
+    old, new = d / "tg-old.img", d / "tg-new.img"
+    for f in (old, new, d / "sub-1.dl"):
+        f.write_bytes(b"x")
+    past = time.time() - 3600
+    os.utime(old, (past, past))
+    os.utime(d / "sub-1.dl", (past, past))
+    asyncio.run(run_until(env.st, lambda: not old.exists(), timeout=1))
+    assert not old.exists() and not (d / "sub-1.dl").exists() and new.exists()

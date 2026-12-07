@@ -362,9 +362,9 @@ def add_telegram(st, src: Path, chat: str, msg_id: int, file_uid: str, title: st
     uid = str(file_uid or "").strip()
     if not uid or ":" in uid:
         return {"result": "fail", "id": None, "position": None}
-    dup = st.db.query("select 1 from ocr_jobs where source_kind=? and source_ref like ? escape '\\' "
-                      "and state in ('preparing','queued','running') limit 1",
-                      (TELEGRAM, "%:" + uid.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")))
+    tail = ":" + uid                                   # přesná shoda konce (LIKE by nerozlišil velikost písmen)
+    dup = st.db.query("select 1 from ocr_jobs where source_kind=? and substr(source_ref, -?)=? "
+                      "and state in ('preparing','queued','running') limit 1", (TELEGRAM, len(tail), tail))
     if dup:
         return {"result": "dup", "id": None, "position": None}
     ref = f"{chat}:{int(msg_id)}:{uid}"
@@ -387,6 +387,29 @@ def telegram_target(row: dict) -> tuple[str, int] | None:
         return (chat, int(mid)) if chat else None
     except ValueError:
         return None
+
+
+_NOTIFY_TASKS: set = set()                        # běžící oznámení (drží odkaz, aby je nesebral garbage collector)
+
+
+def notify(st, row: dict, state: str | None = None) -> None:
+    """Oznámí botovi konec záznamu z Telegramu (hotovo, chyba, zrušeno, smazáno před přečtením). Volá se ze smyčky událostí;
+    oznámení běží na pozadí, takže bot může počkat na obnovení spojení a fronta OCR přitom nestojí."""
+    hook = getattr(getattr(st, "bot", None), "on_ocr_finished", None)
+    if hook is None or (row or {}).get("source_kind") != TELEGRAM:
+        return
+    row = {**row, "state": state or row.get("state")}
+
+    async def go():
+        try:
+            await hook(row)
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001
+            log.exception("OCR: oznámení záznamu %s", row.get("id"))
+    task = asyncio.get_running_loop().create_task(go())
+    _NOTIFY_TASKS.add(task)
+    task.add_done_callback(_NOTIFY_TASKS.discard)
 
 
 def current(st) -> dict:
@@ -617,14 +640,12 @@ class OcrWorker:
 
     async def _notify(self, job_id: int) -> None:
         """Dokončený záznam ohlásí botovi (Telegram upraví svou odpověď na výsledek). Chyba oznámení čtení neovlivní."""
-        bot = getattr(self.st, "bot", None)
-        hook = getattr(bot, "on_ocr_finished", None)
-        if hook is None:
+        if getattr(getattr(self.st, "bot", None), "on_ocr_finished", None) is None:
             return
         try:
             rows = await asyncio.to_thread(self.st.db.query, "select * from ocr_jobs where id=?", (job_id,))
-            if rows and rows[0]["source_kind"] == TELEGRAM and rows[0]["state"] in FINISHED:
-                await hook(rows[0])
+            if rows and rows[0]["state"] in FINISHED:
+                notify(self.st, rows[0])
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001
@@ -640,6 +661,7 @@ class OcrWorker:
         for r in old:
             _unlink_picture(self.st.data, f"{r['id']}.jpg")
             (pictures_dir(self.st.data) / f"{r['id']}.tmp.jpg").unlink(missing_ok=True)
+        await asyncio.to_thread(_clean_temp, self.st.data)
         while not stop.is_set():
             try:
                 exe = await asyncio.to_thread(ocr.binary)
@@ -657,6 +679,19 @@ class OcrWorker:
             except Exception:  # noqa: BLE001
                 log.exception("OCR: smyčka fronty")
                 await _sleep(stop, IDLE)
+
+
+def _clean_temp(data: Path) -> None:
+    """Dočasné soubory po pádu uprostřed zařazování (obrázek z Telegramu, miniatura odběru) starší než PREPARING_STALE."""
+    folder = pictures_dir(data)
+    limit = time.time() - PREPARING_STALE
+    for pat in ("tg-*.img", "sub-*.dl"):
+        for f in folder.glob(pat):
+            try:
+                if f.is_file() and f.stat().st_mtime < limit:
+                    f.unlink()
+            except OSError:
+                pass
 
 
 async def _sleep(stop: asyncio.Event, sec: float) -> None:

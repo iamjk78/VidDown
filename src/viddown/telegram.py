@@ -25,6 +25,7 @@ API = "https://api.telegram.org/bot{token}/{method}"
 FILE_API = "https://api.telegram.org/file/bot{token}/{path}"
 OCR_MAX_BYTES = 20 * 1024 * 1024        # víc bot přes getFile nestáhne
 OCR_REPLY_CHARS = 3800                  # přečtený text v odpovědi (zpráva má nejvýš 4096 znaků)
+OCR_NOTIFY_WAIT = 600                   # s: jak dlouho výsledek OCR čeká na obnovení spojení bota, než se zahodí
 
 
 class TelegramBot:
@@ -262,13 +263,14 @@ class TelegramBot:
         if not self.sender_ok(msg["chat"], msg.get("from")):                 # skupina: jen povolení uživatelé
             return
         if self._ocr_image(msg):                                            # obrázek jde do OCR (popisek není odpověď na captchu)
-            await self._ocr_receive(msg, chat)
             caption = msg.get("caption") or ""
-            if not extract_urls(caption) and not any(e.get("type") == "text_link" for e in msg.get("caption_entities") or []):
-                return
-            msg = {**msg, "entities": msg.get("caption_entities") or []}       # odkaz v popisku se zpracuje jako dřív
-            urls = self._msg_urls(msg, caption)
-            await self._add_urls(chat, msg, urls)
+            urls = self._msg_urls({"caption_entities": msg.get("caption_entities") or []}, caption)
+            try:
+                await self._ocr_receive(msg, chat, quiet_off=bool(urls))
+            except Exception:  # noqa: BLE001 - odkaz z popisku se má zpracovat i po chybě OCR
+                log.exception("OCR obrázek z Telegramu")
+            if urls:                                                          # odkaz v popisku se stáhne jako dřív
+                await self._add_urls(chat, msg, urls)
             return
         text = msg.get("text") or msg.get("caption") or ""
         if await self._captcha_answer(msg, text):                            # odpověď na captchu Keep2Share (viz _captcha_answer)
@@ -340,15 +342,16 @@ class TelegramBot:
         when = time.localtime(msg.get("date") or time.time())
         return "Telegram " + time.strftime("%d. %m. %Y %H:%M", when)
 
-    async def _ocr_receive(self, msg: dict, chat: str) -> None:
-        """Stáhne obrázek ze zprávy a zařadí ho do fronty OCR. Odpověď bota se po přečtení upraví na výsledek."""
-        from . import ocrjobs
+    async def _ocr_receive(self, msg: dict, chat: str, quiet_off: bool = False) -> None:
+        """Stáhne obrázek ze zprávy a zařadí ho do fronty OCR. Odpověď bota se po přečtení upraví na výsledek.
+        `quiet_off`: při vypnutém OCR nic nehlásit (zpráva má odkaz, který se stáhne, takže obrázek byl jen náhled)."""
         L = self.lang()
         img = self._ocr_image(msg) or {}
         st = getattr(self, "app", None)
         reply = {"reply_to_message_id": msg["message_id"]}
         if not self.settings.get("ocr_telegram", True) or st is None:
-            await self.send(t(L, "ocr_off"), chat, **reply)
+            if not quiet_off:
+                await self.send(t(L, "ocr_off"), chat, **reply)
             return
         if int(img.get("file_size") or 0) > OCR_MAX_BYTES:
             await self.send(t(L, "ocr_too_big"), chat, **reply)
@@ -357,6 +360,25 @@ class TelegramBot:
         if not m:
             return
         mid = m["message_id"]
+        try:
+            res = await self._ocr_store(msg, chat, mid, img, st)
+        except Exception as e:  # noqa: BLE001 - odpověď nesmí zůstat na „přijímám“
+            log.exception("OCR obrázek z Telegramu")
+            await self.edit(chat, mid, t(L, "ocr_failed", err=str(e)[:200] or type(e).__name__))
+            return
+        if res is None:
+            return
+        if res["result"] == "ok":
+            await self.edit(chat, mid, t(L, "ocr_queued", id=res["id"], pos=res["position"] or 1))
+        elif res["result"] == "dup":
+            await self.edit(chat, mid, t(L, "ocr_dup"))
+        else:
+            await self.edit(chat, mid, t(L, "ocr_failed", err=t(L, "ocr_bad_image")))
+
+    async def _ocr_store(self, msg: dict, chat: str, mid: int, img: dict, st) -> dict | None:
+        """Stáhne obrázek do dočasného souboru a zařadí ho. None = stažení selhalo (odpověď už je upravená)."""
+        from . import ocrjobs
+        L = self.lang()
         tmpdir = ocrjobs.pictures_dir(st.data)
         tmpdir.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix="tg-", suffix=".img", dir=tmpdir)
@@ -374,23 +396,23 @@ class TelegramBot:
             except Exception as e:  # noqa: BLE001
                 log.warning("OCR obrázek z Telegramu: %s", e)
                 await self.edit(chat, mid, t(L, "ocr_failed", err=str(e)[:200]))
-                return
-            res = await asyncio.to_thread(ocrjobs.add_telegram, st, tmp, chat, mid, img.get("file_unique_id") or "", self._ocr_title(msg))
+                return None
+            return await asyncio.to_thread(ocrjobs.add_telegram, st, tmp, chat, mid, img.get("file_unique_id") or "", self._ocr_title(msg))
         finally:
             tmp.unlink(missing_ok=True)
-        if res["result"] == "ok":
-            await self.edit(chat, mid, t(L, "ocr_queued", id=res["id"], pos=res["position"] or 1))
-        elif res["result"] == "dup":
-            await self.edit(chat, mid, t(L, "ocr_dup"))
-        else:
-            await self.edit(chat, mid, t(L, "ocr_failed", err=t(L, "ocr_bad_image")))
 
     async def on_ocr_finished(self, row: dict) -> None:
         """Volá worker OCR po dokončení záznamu z Telegramu: odpověď bota se upraví na přečtený text (nebo chybu)."""
         from . import ocrjobs
         target = ocrjobs.telegram_target(row)
-        if not target or self.state != "ok" or target[0] != self.chat():
+        if not target or target[0] != self.chat():
             return
+        end = time.monotonic() + OCR_NOTIFY_WAIT                         # bot se možná zrovna připojuje: výsledek počká
+        while self.state != "ok" or not self._client or not self._token:
+            if time.monotonic() >= end or self.state == "off":
+                log.info("OCR: výsledek záznamu %s se do Telegramu nedoručil (bot není připojený)", row.get("id"))
+                return
+            await asyncio.sleep(2)
         L = self.lang()
         if row["state"] == "done":
             if not self.settings.get("ocr_telegram_reply", True):

@@ -128,6 +128,9 @@ def register(app, S) -> None:
             raise HTTPException(404, "Záznam OCR neexistuje.")
         if not await asyncio.to_thread(ocrjobs.cancel, S.db, job_id):
             raise HTTPException(400, "Tuto úlohu už nelze zrušit.")
+        row = await asyncio.to_thread(_row, job_id)
+        if row and row.get("started_at") is None:          # běžící položku ohlásí worker, až čtení skončí
+            ocrjobs.notify(S, row)
         return {"ok": True}
 
     @app.post("/api/ocr/jobs/{job_id}/retry")
@@ -148,7 +151,14 @@ def register(app, S) -> None:
         ids = body.get("ids")
         if not isinstance(ids, list) or not ids or len(ids) > MAX_BATCH or not all(_valid_id(i) for i in ids):
             raise HTTPException(400, "Neplatný výběr.")
-        n = await asyncio.to_thread(ocrjobs.delete, S, list(dict.fromkeys(ids)))
+        ids = list(dict.fromkeys(ids))
+        marks = ",".join("?" * len(ids))
+        waiting = await asyncio.to_thread(S.db.query, f"select * from ocr_jobs where id in ({marks}) and state='queued' "
+                                          f"and source_kind=?", (*ids, ocrjobs.TELEGRAM))
+        n = await asyncio.to_thread(ocrjobs.delete, S, ids)
+        for row in waiting:                                # smazané před přečtením: bot ohlásí zrušení
+            if not await asyncio.to_thread(_row, row["id"]):
+                ocrjobs.notify(S, row, "cancelled")
         return {"deleted": n}
 
     # --- opravy a učení -------------------------------------------------------------------------
