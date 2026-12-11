@@ -301,7 +301,7 @@ class DetailWorker:
     def pick(self, excluded: set[str] | None = None) -> dict | None:
         """Další video k zjištění podrobností (v pořadí zdrojů a videí) z webu, který je právě volný."""
         excluded = self.excluded_hosts() if excluded is None else excluded
-        sql = "select * from catalog_items where detail_state='pending' and state in ('new','queued')"
+        sql = "select * from catalog_items where detail_state='pending' and +state in ('new','queued')"  # +state: SQLite vybere částečný index
         args: list = []
         if excluded:
             sql += " and coalesce(host,'') not in (%s)" % ",".join("?" * len(excluded))
@@ -547,7 +547,7 @@ class DetailWorker:
     def pending_anims(self, limit: int) -> list[dict]:
         """Animace čekající na stažení; storyboardy se přeskočí, dokud chybí ffmpeg (jinak by se natrvalo označily jako nepodařené)."""
         sql = ("select id, url, anim_url from catalog_items where anim_file is null and anim_url is not null and anim_url != '' "
-               "and state in ('new','queued')")
+               "and +state in ('new','queued')")  # +state: bez něj SQLite sahá na index stavu a prochází celou tabulku
         if not self.ffmpeg():
             sql += " and anim_url not like 'sb:%'"
         return self.db.query(sql + " order by source_id, pos limit ?", (limit,))
@@ -847,7 +847,7 @@ class DetailWorker:
             "sum(anim_file is null and anim_url is not null and anim_url != '') anim_pending, sum(anim_url is null and detail_state='done') anim_scan, sum(anim_file is not null and anim_file != '') anim_have, "
             "sum(anim_file = '') anim_failed, sum(detail_state='done' and published_at is null) no_date, sum(published_at > 0) have_date, "
             "sum(ocr_text is null and thumb_file is not null and thumb_file != '') ocr_pending, sum(ocr_text != '') ocr_have "
-            "from catalog_items where state in ('new','queued')")[0]
+            "from catalog_items where +state in ('new','queued')")[0]
         now = time.monotonic()
         return {"pending": r["pending"] or 0, "slow": r["slow"] or 0, "done": r["done"] or 0, "failed": r["failed"] or 0,
                 "thumbs_pending": r["thumbs_pending"] or 0, "thumbs_failed": r["thumbs_failed"] or 0,

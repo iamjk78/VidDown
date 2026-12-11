@@ -720,9 +720,16 @@ def create_app(app_state) -> FastAPI:
     def _overview():
         return {**catalog.sources_out(S.db), "details": _details()}
 
+    ov_cache: dict = {"t": 0.0, "v": None}          # GET se mezi obnoveními v okně 2 s nepočítá znovu (na NAS jsou dotazy drahé)
+
     @app.get("/api/catalog")
     async def catalog_overview():
-        return await asyncio.to_thread(_overview)
+        now = time.monotonic()
+        if ov_cache["v"] is not None and now - ov_cache["t"] < 2.0:
+            return ov_cache["v"]
+        v = await asyncio.to_thread(_overview)
+        ov_cache.update(t=time.monotonic(), v=v)
+        return v
 
     @app.post("/api/catalog/pause")
     async def catalog_pause(req: Request):

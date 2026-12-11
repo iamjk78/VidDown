@@ -1477,7 +1477,7 @@ function renderCatalog() {
   $('#catpager').onclick = e => { const b = e.target.closest('[data-page]'); if (b && !b.disabled) { CAT.offset = (+b.dataset.page - 1) * CAT.limit; catLoad(); $('#mainwrap').scrollTop = 0; } };
   catPaintTools(); catPaintBanner();
   catLoad();
-  App.timer = setInterval(catPoll, 3000);
+  App.timer = setInterval(catPoll, 5000);
 }
 const CAT_AUTO_HOURS = [6, 12, 24, 72, 168];
 function catPaintAuto() {
@@ -1500,8 +1500,9 @@ async function catLoad() {
   } catch (e) { if (e.message !== 'auth') toast(e.message, true); }
 }
 async function catPoll() {
-  if (App.view !== 'catalog' || document.hidden || CAT.busy) return;
+  if (App.view !== 'catalog' || document.hidden || CAT.busy || CAT.polling) return;   // dotaz ještě běží: nepřidávat další (na pomalém NAS by se hromadily)
   const seq = CAT.seq;
+  CAT.polling = true;
   try {
     const [ov, data] = await Promise.all([api('/api/catalog'), api('/api/catalog/items?' + catQuery())]);
     if (seq !== CAT.seq || App.view !== 'catalog') return;
@@ -1510,6 +1511,7 @@ async function catPoll() {
     const sig = JSON.stringify(data);
     if (sig !== CAT.sig) { CAT.sig = sig; CAT.data = data; catPaintGrid(); catPaintSel(); catPaintPager(); }
   } catch (e) { /* další průchod to zkusí znovu */ }
+  finally { CAT.polling = false; }
 }
 function catPaintAll() { catPaintSources(); catPaintTools(); catPaintGrid(); catPaintSel(); catPaintPager(); }
 function catPaintBanner() {
