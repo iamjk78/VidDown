@@ -300,6 +300,9 @@ MIGRATIONS: list[tuple[int, object]] = [
     (13, OCR_MENU_V13),        # menu OCR: fronta, historie, opravy, pravidla, profily variant
     (14, CAPTCHA_ARCHIVE_V14),  # archiv captch Keep2Share (obrázky, bez textu odpovědi)
     (15, "alter table ocr_jobs add column moved_at real"),  # kdy skener přesunul obrázek do Processed_picture (měření délky čtení)
+    (16, "create index if not exists jobs_finished on jobs(finished_at)"),   # statistiky „dnes“ v proudu událostí
+    # souhrn katalogu (počty podle zdroje a stavu) čte jen tento index, bez přístupu k tabulce
+    (17, "create index if not exists catalog_items_summary on catalog_items(source_id, state, detail_state, downloaded_before, rejected_before)"),
 ]
 
 
@@ -329,6 +332,8 @@ class DB:
         with self.conn() as c:
             c.execute("pragma journal_mode=wal")
         self.migrate()
+        with self.conn() as c:
+            c.execute("pragma optimize")            # na SQLite ≥ 3.46 aktualizuje statistiky plánovače; na starším je to bez účinku
 
     @property
     def schema_version(self) -> int:
@@ -380,10 +385,19 @@ class DB:
                 done.append(ver)
             return done
 
-    @contextmanager
-    def conn(self):
+    def _open(self, reader: bool = False) -> sqlite3.Connection:
         c = sqlite3.connect(self.path, timeout=30, isolation_level=None)
         c.row_factory = sqlite3.Row
+        c.execute("pragma synchronous=normal")      # WAL: při výpadku proudu jde nejvýš o poslední zápis, databáze se nepoškodí
+        # čtecí spojení žijí trvale na každém vlákně poolu, proto malá cache (12 vláken × 2 MB); zápisová jsou krátká a mají větší
+        c.execute("pragma cache_size=-2000" if reader else "pragma cache_size=-16000")
+        if not reader:
+            c.execute("pragma temp_store=memory")
+        return c
+
+    @contextmanager
+    def conn(self):
+        c = self._open()
         try:
             yield c
         finally:
@@ -454,8 +468,12 @@ class DB:
             return c.execute(f"update jobs set {cols} where {where}", (*kw.values(), *args)).rowcount
 
     def query(self, sql: str, args=()) -> list[dict]:
-        with self.conn() as c:
-            return [dict(r) for r in c.execute(sql, args).fetchall()]
+        """Čtení. Spojení se drží na vlákno (cache stránek SQLite přežije mezi dotazy); bez transakce, takže nic nezůstane otevřené."""
+        c = getattr(self._local, "reader", None)
+        if c is None:
+            c = self._open(reader=True)
+            self._local.reader = c
+        return [dict(r) for r in c.execute(sql, args).fetchall()]
 
     def queue(self) -> list[dict]:
         """Aktivní úlohy v pořadí fronty (včetně rodičů playlistů, které ještě mají aktivní děti)."""
@@ -641,7 +659,7 @@ class DB:
 
     def stats_today(self) -> dict:
         start = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
-        r = self.query("select status, count(*) n, coalesce(sum(filesize),0) b from jobs where finished_at>=? group by status", (start,))
+        r = self.query("select status, count(*) n, coalesce(sum(filesize),0) b from jobs where finished_at>=? group by +status", (start,))
         d = {x["status"]: x for x in r}
         return {"done": d.get("done", {}).get("n", 0), "failed": d.get("failed", {}).get("n", 0),
                 "bytes": d.get("done", {}).get("b", 0)}

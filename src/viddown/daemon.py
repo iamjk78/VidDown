@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
 import logging.handlers
@@ -212,6 +213,8 @@ async def _main(st: AppState, host: str, port: int, open_browser: bool) -> None:
     st.bot = TelegramBot(st.runner, st.db, st.settings, st.secrets, st.engines)
     st.bot.app = st               # příkaz /aplikace
     st.runner.listeners.append(st.bot)
+    # víc vláken pro dotazy do databáze a souborů: GUI se nečeká na stahování a obnovení katalogu (výchozí pool je na 2 jádrech jen 6)
+    loop.set_default_executor(ThreadPoolExecutor(max_workers=12, thread_name_prefix="viddown"))
     app = create_app(st)
     config = uvicorn.Config(app, host=host, port=port, log_level="warning", access_log=False, lifespan="off",
                             timeout_graceful_shutdown=3)

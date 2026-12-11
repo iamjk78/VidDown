@@ -638,10 +638,14 @@ def _where(source: int | None, q: str, res: list[str] | None, state: list[str] |
         where.append("i.source_id=?")
         args.append(int(source))
     for tok in norm((q or "")[:MAX_QUERY_CHARS]).split()[:MAX_QUERY_TOKENS]:
-        # text z miniatur se hledá jen při zapnutém OCR (jinak se nepoužívá ani skrytý, starý text)
-        extra = " || ' ' || coalesce(i.ocr_norm, '')" if ocr_on else ""
-        where.append(f"(i.search || ' ' || coalesce(s.title_search, ''){extra}) like ? escape '\\'")
-        args.append(_like(tok))
+        # slovo (bez mezer) se hledá zvlášť v názvu videa, v názvu zdroje a při zapnutém OCR v textu z miniatury;
+        # bez spojování řetězců na každém řádku (na NAS to bylo nejdražší místo dotazu)
+        # název zdroje jako poddotaz (vyhodnotí se jednou pro všechny zdroje, ne na každém řádku)
+        parts = ["i.search like ? escape '\\'", "i.source_id in (select id from catalog_sources where title_search like ? escape '\\')"]
+        if ocr_on:
+            parts.append("i.ocr_norm like ? escape '\\'")
+        where.append("(" + " or ".join(parts) + ")")
+        args.extend([_like(tok)] * len(parts))
     want_ocr = {x for x in (ocr or []) if x in ("yes", "no")} if ocr_on else set()
     if want_ocr == {"yes"}:                                                   # s textem / bez textu (obojí = bez filtru); nepřečtené se nepočítají
         where.append("(i.ocr_text is not null and i.ocr_text != '')")
@@ -680,7 +684,7 @@ def query_items(db, source: int | None = None, q: str = "", res: list[str] | Non
     else:
         order = f"s.title_search, i.source_id, i.pos {d}, i.id"
     limit, offset = max(1, min(int(limit), 500)), max(0, min(int(offset), MAX_OFFSET))
-    total = db.query(f"select count(*) n {sql_from}", args)[0]["n"]
+    total = db.query(f"select count(*) n {sql_from}", args)[0]["n"]     # bez cache: po změně katalogu musí číst aktuální počet
     rows = db.query(f"select i.*, s.title as source_title, s.folder as source_folder, s.kind as source_kind {sql_from} "
                     f"order by {order} limit ? offset ?", [*args, limit, offset])
     return {"total": total, "items": [item_out(r) for r in rows]}

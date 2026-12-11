@@ -214,6 +214,15 @@ def create_app(app_state) -> FastAPI:
     async def get_state():
         return await asyncio.to_thread(state)
 
+    snap: dict = {"t": 0.0, "v": None}               # stav počítá jednou za ~1 s pro všechny otevřené proudy (ne pro každého klienta zvlášť)
+    snap_lock = asyncio.Lock()                       # souběžní klienti čekají na jeden výpočet, nepočítají stav každý zvlášť
+
+    async def shared_state() -> dict:
+        async with snap_lock:
+            if snap["v"] is None or time.monotonic() - snap["t"] >= 0.9:
+                snap.update(t=time.monotonic(), v=await asyncio.to_thread(state))
+            return snap["v"]
+
     @app.get("/api/events")
     async def events(req: Request):
         async def gen():
@@ -221,7 +230,7 @@ def create_app(app_state) -> FastAPI:
             while not getattr(S, "stopping", False) and not await req.is_disconnected():
                 if not authed(req):                                      # odhlášení nebo změna hesla ukončí i už otevřený proud
                     return
-                st = await asyncio.to_thread(state)
+                st = await shared_state()
                 payload = json.dumps(st, ensure_ascii=False, default=str)
                 h = hashlib.md5(payload.encode()).hexdigest()
                 if h != last:
@@ -720,15 +729,29 @@ def create_app(app_state) -> FastAPI:
     def _overview():
         return {**catalog.sources_out(S.db), "details": _details()}
 
-    ov_cache: dict = {"t": 0.0, "v": None}          # GET se mezi obnoveními v okně 2 s nepočítá znovu (na NAS jsou dotazy drahé)
+    # GET se mezi obnoveními v okně 2 s nepočítá znovu (na NAS jsou dotazy drahé); „gen“ se zvýší při každém zápisu
+    ov_cache: dict = {"t": 0.0, "v": None, "gen": 0}
+
+    @app.middleware("http")
+    async def catalog_cache_invalidate(request: Request, call_next):
+        """Po každém zápisu do katalogu se přehled znovu nepoužije z cache (jinak by GUI ukázala staré počty a stav).
+        Invalidace běží i při chybě, aby částečně provedený zápis nezůstal v cache."""
+        try:
+            return await call_next(request)
+        finally:
+            if request.method != "GET" and request.url.path.startswith("/api/catalog"):
+                ov_cache["v"] = None
+                ov_cache["gen"] += 1
 
     @app.get("/api/catalog")
     async def catalog_overview():
         now = time.monotonic()
         if ov_cache["v"] is not None and now - ov_cache["t"] < 2.0:
             return ov_cache["v"]
+        gen = ov_cache["gen"]
         v = await asyncio.to_thread(_overview)
-        ov_cache.update(t=time.monotonic(), v=v)
+        if ov_cache["gen"] == gen:             # zápis proběhl během výpočtu: výsledek je starý, do cache se neukládá
+            ov_cache.update(t=time.monotonic(), v=v)
         return v
 
     @app.post("/api/catalog/pause")

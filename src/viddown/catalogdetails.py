@@ -156,6 +156,7 @@ class DetailWorker:
         catalog.SCAN_GATE = self.scan_gate
         self.used_fallback: dict[str, float] = {}     # web -> kdy naposledy pomohla záložní proxy
         self.cdn_next: dict[str, float] = {}          # server miniatur -> nejdřív kdy další stažení
+        self.drop_at = float("-inf")                     # kdy naposledy proběhlo čištění „pomalých“ položek (při vypnutém prohlížeči)
         self.src_scanned: dict[int, int] = {}        # zdroj -> nejvyšší číslo videa bez animace při prohledání jeho stránek (nová videa = znovu)
         self.page_hosts: set[str] = set()            # weby, na kterých právě běží sken stránky videa
         self.slow_task: asyncio.Task | None = None   # pomalá vrstva (prohlížeč): nejvýš jedno video najednou
@@ -487,7 +488,8 @@ class DetailWorker:
                     slow = await asyncio.to_thread(self.pick_slow, self.excluded_hosts())   # jeden prohlížeč najednou, až po rychlé práci
                     if slow is not None:
                         self.slow_task = asyncio.create_task(self.process_slow(slow))
-                if not self.st.settings.get("catalog_slow_browser"):
+                if not self.st.settings.get("catalog_slow_browser") and time.monotonic() - self.drop_at > 30:
+                    self.drop_at = time.monotonic()
                     await asyncio.to_thread(self.drop_slow)
                 if self.slow_task is not None and self.slow_task.done():
                     t, self.slow_task = self.slow_task, None
@@ -499,7 +501,9 @@ class DetailWorker:
                 log.exception("katalog: podrobnosti, neočekávaná chyba")
                 await _sleep(stop, 5)
                 continue
-            await _sleep(stop, 0.5)
+            # nic k práci: dotaz do fronty se nemá opakovat každou půlsekundu (na NAS je to zbytečná zátěž)
+            idle = item is None and not self.active and self.slow_task is None
+            await _sleep(stop, 2.0 if idle else 0.5)
         tasks = [*self.active.values(), *([self.slow_task] if self.slow_task else [])]
         for t in tasks:
             t.cancel()
@@ -647,8 +651,8 @@ class DetailWorker:
 
     def pick_source_scan(self, excluded: set[str]) -> dict | None:
         for r in self.db.query(
-                "select s.id, s.url, (select max(i.id) from catalog_items i where i.source_id=s.id and i.anim_url is null "
-                "and i.state in ('new','queued')) top from catalog_sources s where s.status='done' and top is not null order by s.id"):
+                "select s.id, s.url, max(i.id) top from catalog_sources s join catalog_items i on i.source_id=s.id "
+                "and i.anim_url is null and +i.state in ('new','queued') where s.status='done' group by s.id order by s.id"):
             if self.src_scanned.get(r["id"], 0) >= r["top"]:
                 continue
             if catalog.domain(r["url"]) in excluded:
