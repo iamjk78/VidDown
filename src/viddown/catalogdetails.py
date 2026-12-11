@@ -652,7 +652,7 @@ class DetailWorker:
     def pick_source_scan(self, excluded: set[str]) -> dict | None:
         for r in self.db.query(
                 "select s.id, s.url, max(i.id) top from catalog_sources s join catalog_items i on i.source_id=s.id "
-                "and i.anim_url is null and +i.state in ('new','queued') where s.status='done' group by s.id order by s.id"):
+                "and i.anim_url is null and i.state in ('new','queued') where s.status='done' group by s.id order by s.id"):
             if self.src_scanned.get(r["id"], 0) >= r["top"]:
                 continue
             if catalog.domain(r["url"]) in excluded:

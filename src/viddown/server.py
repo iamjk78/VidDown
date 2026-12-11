@@ -732,27 +732,37 @@ def create_app(app_state) -> FastAPI:
     # GET se mezi obnoveními v okně 2 s nepočítá znovu (na NAS jsou dotazy drahé); „gen“ se zvýší při každém zápisu
     ov_cache: dict = {"t": 0.0, "v": None, "gen": 0}
 
+    ov_lock = asyncio.Lock()                # jeden výpočet přehledu naráz; ostatní GET počkají a dostanou výsledek z cache
+
+    def _drop_overview(request: Request) -> None:
+        if request.method != "GET" and request.url.path.startswith("/api/catalog"):
+            ov_cache["v"] = None
+            ov_cache["gen"] += 1
+
     @app.middleware("http")
     async def catalog_cache_invalidate(request: Request, call_next):
-        """Po každém zápisu do katalogu se přehled znovu nepoužije z cache (jinak by GUI ukázala staré počty a stav).
-        Invalidace běží i při chybě, aby částečně provedený zápis nezůstal v cache."""
+        """Po úspěšném zápisu do katalogu se přehled znovu nepoužije z cache. Odmítnutý požadavek (401, 403, 4xx) cache nemaže;
+        výjimka (částečně provedený zápis) ji maže taky."""
         try:
-            return await call_next(request)
-        finally:
-            if request.method != "GET" and request.url.path.startswith("/api/catalog"):
-                ov_cache["v"] = None
-                ov_cache["gen"] += 1
+            resp = await call_next(request)
+        except Exception:
+            _drop_overview(request)
+            raise
+        if resp.status_code < 400:
+            _drop_overview(request)
+        return resp
 
     @app.get("/api/catalog")
     async def catalog_overview():
-        now = time.monotonic()
-        if ov_cache["v"] is not None and now - ov_cache["t"] < 2.0:
-            return ov_cache["v"]
-        gen = ov_cache["gen"]
-        v = await asyncio.to_thread(_overview)
-        if ov_cache["gen"] == gen:             # zápis proběhl během výpočtu: výsledek je starý, do cache se neukládá
-            ov_cache.update(t=time.monotonic(), v=v)
-        return v
+        async with ov_lock:
+            now = time.monotonic()
+            if ov_cache["v"] is not None and now - ov_cache["t"] < 2.0:
+                return ov_cache["v"]
+            gen = ov_cache["gen"]
+            v = await asyncio.to_thread(_overview)
+            if ov_cache["gen"] == gen:      # zápis proběhl během výpočtu: výsledek je starý, do cache se neukládá
+                ov_cache.update(t=time.monotonic(), v=v)
+            return v
 
     @app.post("/api/catalog/pause")
     async def catalog_pause(req: Request):

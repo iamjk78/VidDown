@@ -365,6 +365,15 @@ def test_captcha_is_sent_once_and_a_late_answer_is_still_used(rt, monkeypatch):
     assert sent == [jid] and len(requested) == 1
 
 
+async def _until(cond, timeout: float = 5.0) -> None:
+    """Čeká, až bude podmínka splněna (nejvýš `timeout` s)."""
+    loop = asyncio.get_running_loop()
+    end = loop.time() + timeout
+    while not cond():
+        assert loop.time() < end, "podmínka se nesplnila včas"
+        await asyncio.sleep(0.01)
+
+
 def test_renew_sends_one_new_captcha_and_answers_go_to_it(rt, monkeypatch):
     """Tlačítko „Nová captcha“ zruší čekající captchu a pošle jednu novou; odpověď patří nové."""
     r, db = rt
@@ -387,10 +396,9 @@ def test_renew_sends_one_new_captcha_and_answers_go_to_it(rt, monkeypatch):
     async def main():
         assert r.renew_captcha(jid) is False                 # nic nečeká
         task = asyncio.create_task(r._k2s_ask_captcha(job, C(), ProcHolder(), {"k2s_captcha_minutes": 5}))
-        await asyncio.sleep(0.05)
+        await _until(lambda: jid in r.k2s_pending)            # čeká se na událost, ne na pevný čas (test byl nestabilní pod zátěží)
         assert r.renew_captcha(jid) is True
-        await asyncio.sleep(0.05)
-        assert len(sent) == 2 and len(requested) == 2        # nová captcha se poslala jednou
+        await _until(lambda: len(sent) == 2 and len(requested) == 2)   # nová captcha se poslala jednou
         assert r.answer_captcha(jid, "xyz") is True
         return await asyncio.wait_for(task, 5)
     ch, answer = asyncio.run(main())

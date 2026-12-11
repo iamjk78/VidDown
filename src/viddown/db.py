@@ -300,9 +300,14 @@ MIGRATIONS: list[tuple[int, object]] = [
     (13, OCR_MENU_V13),        # menu OCR: fronta, historie, opravy, pravidla, profily variant
     (14, CAPTCHA_ARCHIVE_V14),  # archiv captch Keep2Share (obrázky, bez textu odpovědi)
     (15, "alter table ocr_jobs add column moved_at real"),  # kdy skener přesunul obrázek do Processed_picture (měření délky čtení)
-    (16, "create index if not exists jobs_finished on jobs(finished_at)"),   # statistiky „dnes“ v proudu událostí
+]
+
+# Indexy mimo verzované migrace: „if not exists“ při každém startu. Nezvedají user_version, takže návrat na starší
+# VidDown (bez těchto indexů) nevyžaduje obnovu databáze ze zálohy.
+INDEXES = [
+    "create index if not exists jobs_finished on jobs(finished_at)",          # statistiky „dnes“ v proudu událostí
     # souhrn katalogu (počty podle zdroje a stavu) čte jen tento index, bez přístupu k tabulce
-    (17, "create index if not exists catalog_items_summary on catalog_items(source_id, state, detail_state, downloaded_before, rejected_before)"),
+    "create index if not exists catalog_items_summary on catalog_items(source_id, state, detail_state, downloaded_before, rejected_before)",
 ]
 
 
@@ -333,6 +338,8 @@ class DB:
             c.execute("pragma journal_mode=wal")
         self.migrate()
         with self.conn() as c:
+            for stmt in INDEXES:
+                c.execute(stmt)
             c.execute("pragma optimize")            # na SQLite ≥ 3.46 aktualizuje statistiky plánovače; na starším je to bez účinku
 
     @property

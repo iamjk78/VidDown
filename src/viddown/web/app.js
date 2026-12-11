@@ -54,12 +54,13 @@ function parseHash() { const h = (location.hash || '#queue').slice(1).split('/')
 /* ------------------------------------------------------------ pomocné */
 async function api(path, opts = {}) {
   const o = { method: opts.method || 'GET', headers: {} };
+  if (opts.signal) o.signal = opts.signal;                 // zrušený požadavek (AbortController) se nepřeloží na chybu serveru
   if (opts.body instanceof FormData) o.body = opts.body;
   else if (opts.body !== undefined) { o.body = JSON.stringify(opts.body); o.headers['Content-Type'] = 'application/json'; }
   let r;
-  try { r = await fetch(path, o); } catch (e) { throw new Error(T('Server neodpovídá. Zkontrolujte, že VidDown běží, a zkuste to znovu.', 'The server is not responding. Check that VidDown is running and try again.')); }
+  try { r = await fetch(path, o); } catch (e) { if (e.name === 'AbortError') throw e; throw new Error(T('Server neodpovídá. Zkontrolujte, že VidDown běží, a zkuste to znovu.', 'The server is not responding. Check that VidDown is running and try again.')); }
   if (r.status === 401 && !path.startsWith('/api/login')) { renderLogin(); throw new Error('auth'); }
-  let data = null; try { data = await r.json(); } catch (e) { /* bez těla */ }
+  let data = null; try { data = await r.json(); } catch (e) { if (e.name === 'AbortError') throw e; /* bez těla */ }
   if (!r.ok) {
     let msg = data && (data.detail || data.error);
     if (Array.isArray(msg) || (msg && typeof msg === 'object')) msg = T('Neplatný požadavek.', 'Invalid request.');
@@ -1491,13 +1492,15 @@ function catPaintAuto() {
 }
 async function catLoad() {
   const seq = ++CAT.seq;
+  if (CAT.ctl) CAT.ctl.abort();                            // předchozí výběr (jiný zdroj, řazení, hledání): server výpočet dokončí, ale odpověď se zahodí
+  const ctl = CAT.ctl = new AbortController();
   try {
-    const [ov, data] = await Promise.all([api('/api/catalog'), api('/api/catalog/items?' + catQuery())]);
+    const [ov, data] = await Promise.all([api('/api/catalog', { signal: ctl.signal }), api('/api/catalog/items?' + catQuery(), { signal: ctl.signal })]);
     if (seq !== CAT.seq || App.view !== 'catalog') return;
     CAT.ov = ov; CAT.data = data; CAT.sig = JSON.stringify(data);
     if (data.total && !data.items.length && CAT.offset > 0) { CAT.offset = Math.max(0, (Math.ceil(data.total / CAT.limit) - 1) * CAT.limit); return catLoad(); }
     catPaintAll(); catDonePrompt();
-  } catch (e) { if (e.message !== 'auth') toast(e.message, true); }
+  } catch (e) { if (seq !== CAT.seq || e.name === 'AbortError') return; if (e.message !== 'auth') toast(e.message, true); }
 }
 async function catPoll() {
   if (App.view !== 'catalog' || document.hidden || CAT.busy || CAT.polling) return;   // dotaz ještě běží: nepřidávat další (na pomalém NAS by se hromadily)
