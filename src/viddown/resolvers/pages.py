@@ -94,8 +94,6 @@ async def _open_story(url: str, ctx) -> dict:
     media: dict[str, str] = {}   # celý soubor -> "audio" | "video"
     async with async_playwright() as p:
         kw = {"headless": True}
-        if s.get("proxy"):
-            kw["proxy"] = {"server": s["proxy"]}
         try:
             browser = await p.chromium.launch(**kw)
         except Exception as e:  # noqa: BLE001

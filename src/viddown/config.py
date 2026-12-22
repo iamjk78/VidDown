@@ -100,7 +100,6 @@ DEFAULTS: dict = {
     "cookies_browser": "chrome",
     "cookies_use": "always",        # always | needed (nejdřív bez cookies, s nimi až když web chce přihlášení)
     "cookies_always_hosts": "",     # weby (čárkami), které při „needed“ dostávají cookies vždy
-    "proxy": "",
     "network_access": False,
     "port": 8765,
     # telegram
@@ -120,8 +119,8 @@ DEFAULTS: dict = {
     "auto_backup_keep": 5,          # kolik záloh uchovat; po úspěšné záloze se starší smažou
     # katalog (PLAN.md kap. 20)
     "catalog_thumbs_dir": "",               # složka miniatur katalogu; prázdné = <data>/catalog/thumbs
-    "catalog_proxy_fallback": "",           # záložní proxy pro Katalog: zkusí se jednou po chybě spojení nebo serveru (ne po omezení 429)
     "catalog_hour_limit": 600,              # nejvýš tolik dotazů na jeden web za hodinu při zjišťování podrobností a stránek (0 = bez stropu)
+    "k2s_use_account": False,               # stahovat z Keep2Share s přihlášením (účet v Nastavení); výchozí je bez účtu (anonymně, volné stahování)
     "k2s_enabled": True,                    # Keep2Share přes oficiální API (viz resolvers/k2s.py); jen pro adresy k2s.cc / keep2share.cc
     "k2s_retry_minutes": 60,                # jak často se čekající položka Keep2Share zkouší znovu (min 15, max 1440)
     "k2s_captcha_minutes": 30,              # jak dlouho se čeká na odpověď na captchu z Telegramu (5–120)
@@ -131,17 +130,8 @@ DEFAULTS: dict = {
     "catalog_anim": False,                  # stahovat animované náhledy (gif, webp, mp4), které web nabízí (přehrají se po najetí myší)
     "catalog_anim_pages": True,             # při zapnutých animacích hledat náhled i na stránce videa (jeden dotaz navíc na video)
     "catalog_anim_max_mb": 5,               # největší povolená velikost jedné animace (MB, 1–20)
-    "catalog_ocr": False,                   # experimentální: číst text v miniaturách katalogu (OCR přes tesseract) a hledat v něm
-    "ocr_places": ["catalog"],              # kde se ukazuje akce „Přidat do OCR“: catalog | queue | history | subs
-    "ocr_history_max": 1000,                # nejvýš tolik dokončených záznamů v historii OCR (50–5000); starší se mažou i s obrázky
-    "ocr_variants": True,                   # zkoušet orientace (0/90/270°) a předzpracování obrázku a vybrat nejjistější čtení
-    "ocr_rule_hits": 2,                     # kolik shodných ručních oprav aktivuje pravidlo záměny (2–5)
-    "captcha_archive": True,                # ukládat captchy Keep2Share do archivu (před odesláním do Telegramu)
-    "captcha_archive_days": 30,             # archiv captch: starší obrázky se mažou (1–3650 dní)
     "path_to_picture": "",                  # celá cesta k nejnovějšímu obrázku captchy (zapisuje se automaticky)
     "text_code": "",                        # text z captchy napsaný v aplikaci (přepisuje se každým novým zápisem)
-    "ocr_telegram": True,                   # obrázek poslaný Telegram botovi se zařadí do fronty OCR
-    "ocr_telegram_reply": True,             # po přečtení bot pošle přečtený text zpět (jinak jen odkaz na historii)
     "catalog_slow_browser": True,           # u webů bez podpory yt-dlp zjišťovat podrobnosti i prohlížečem (až nakonec)
     # aktualizace aplikace zevnitř (PLAN.md kap. 18)
     "app_update_repo": "iamjk78/VidDown",    # GitHub repozitář s vydáními (vlastník/název)
@@ -154,7 +144,6 @@ DEFAULTS: dict = {
     "history_days": 0,              # 0 = neomezeně
 }
 
-OCR_PLACES = ("catalog", "queue", "history", "subs")      # místa, kde může být akce „Přidat do OCR“
 
 CHOICES = {
     "perf_mode": ["full", "balanced", "eco"],
@@ -351,10 +340,6 @@ class Settings:
                     if len(str(val or "")) > 4000:
                         raise ValueError("cookies_always_hosts is too long")
                     val = ", ".join(parse_hosts(str(val or "")))
-                if k == "catalog_proxy_fallback":
-                    val = str(val or "").strip()
-                    if val and not re.fullmatch(r"(?:(?:https?|socks5h?|socks4)://)?[^\s/]+(?::\d{1,5})?/?", val):
-                        raise ValueError("catalog_proxy_fallback must look like socks5://host:port or http://host:port")
                 if k == "app_update_hours" and val not in APP_UPDATE_HOURS:
                     raise ValueError(f"app_update_hours must be one of {APP_UPDATE_HOURS}")
                 if k == "auto_backup_hours" and val not in AUTO_BACKUP_HOURS:
@@ -368,16 +353,6 @@ class Settings:
                         raise ValueError("methods must be ytdlp/sniffer")
                 if k == "channel_tabs" and any(x not in ("videos", "shorts", "streams") for x in val):
                     raise ValueError("channel_tabs must be videos/shorts/streams")
-                if k == "ocr_places":
-                    val = list(dict.fromkeys(val))
-                    if any(x not in OCR_PLACES for x in val):
-                        raise ValueError(f"ocr_places must be a subset of {OCR_PLACES}")
-                if k == "ocr_history_max" and not 50 <= val <= 5000:
-                    raise ValueError("ocr_history_max must be 50-5000")
-                if k == "ocr_rule_hits" and not 2 <= val <= 5:
-                    raise ValueError("ocr_rule_hits must be 2-5")
-                if k == "captcha_archive_days" and not 1 <= val <= 3650:
-                    raise ValueError("captcha_archive_days must be 1-3650")
                 current[k] = val
             tmp = self.path.with_suffix(".tmp")
             with open(tmp, "w", encoding="utf-8") as f:                 # fsync: po výpadku proudu nezůstane prázdný soubor

@@ -159,6 +159,48 @@ class Client:
             raise K2SError(f"odpověď bez odkazu (pole: {', '.join(sorted(data))})", None, "other")
         return url
 
+    def file_info(self, file_id: str, auth_token: str | None = None) -> dict:
+        """Název, velikost (bajty) a dostupnost souboru přes getFilesInfo. Neexistující nebo nedostupný soubor → None u názvu a velikosti,
+        available False. `free`: lze stáhnout bez prémia (None, když to API neřeklo)."""
+        body: dict = {"ids": [file_id], "extended_info": True}
+        if auth_token:
+            body["auth_token"] = auth_token
+        data = self._post("/getFilesInfo", body)
+        files = data.get("files") or []
+        f = files[0] if files and isinstance(files[0], dict) else {}
+        size = f.get("size")
+        ok = f.get("is_available") is not False and f.get("name")
+        free = f.get("isAvailableForFree")
+        ext = f.get("extended_info") if isinstance(f.get("extended_info"), dict) else {}
+        vi = ext.get("video_info") if isinstance(ext.get("video_info"), dict) else {}
+
+        def num(v, kind=float):
+            return kind(v) if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0 else None
+        return {"name": str(f["name"]) if ok else None,
+                "size": int(size) if ok and isinstance(size, int) and size > 0 else None,
+                "available": f.get("is_available") if isinstance(f.get("is_available"), bool) else None,
+                "free": free if isinstance(free, bool) else None,
+                "type": str(ext["content_type"]) if ext.get("content_type") else None,
+                "duration": num(vi.get("duration")), "width": num(vi.get("width"), int), "height": num(vi.get("height"), int)}
+
+    def file_date(self, file_id: str, auth_token: str | None = None) -> str | None:
+        """Datum nahrání (`date_created` z getFileStatus, např. „2026-11-19 10:48:20“) nebo None."""
+        body: dict = {"id": file_id}
+        if auth_token:
+            body["auth_token"] = auth_token
+        d = self._post("/getFileStatus", body).get("date_created")
+        return str(d) if d else None
+
+    def thumbnail_url(self, file_id: str) -> str | None:
+        """Adresa náhledu z veřejného rozhraní webu k2s.cc (není v dokumentovaném API, může se změnit; chyba = None)."""
+        try:
+            r = self._http.get(f"https://api.k2s.cc/v1/files/{file_id}")
+            thumbs = r.json().get("thumbnails") if r.status_code == 200 else None
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return None
+        url = thumbs[0] if isinstance(thumbs, list) and thumbs else None
+        return url if isinstance(url, str) and url.startswith("https://") else None
+
     def request_captcha(self) -> Challenge:
         data = self._post("/requestCaptcha", {})
         ch = data.get("challenge")

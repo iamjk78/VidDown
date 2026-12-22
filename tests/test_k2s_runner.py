@@ -1,5 +1,6 @@
 """Keep2Share ve frontě: odpočet, captcha od uživatele, neexistující soubor, stahování – s falešným API (bez sítě)."""
 import asyncio
+import json
 
 import httpx
 import pytest
@@ -154,6 +155,7 @@ def test_login_is_used_and_token_cached(rt, monkeypatch, tmp_path):
     sec = Secrets(tmp_path / "secrets.json")
     sec.set_k2s_login("uzivatel", "heslo")
     r.secrets = sec
+    r.settings.update({"k2s_use_account": True})            # výchozí je bez účtu
     logins = []
     monkeypatch.setattr(ScriptedClient, "login", lambda self, u, p: (logins.append((u, p)), "tok1")[1], raising=False)
     ScriptedClient.script = ["https://dl.example.test/f.rar"]
@@ -172,6 +174,19 @@ def test_anonymous_when_no_login_is_set(rt, monkeypatch, tmp_path):
     ScriptedClient.script = ["https://dl.example.test/f.rar"]
     run_job(r, db, monkeypatch)
     assert ScriptedClient.calls[0]["token"] is None
+
+
+def test_saved_login_is_ignored_unless_account_switch_is_on(rt, monkeypatch, tmp_path):
+    from viddown.config import Secrets
+    r, db = rt
+    sec = Secrets(tmp_path / "secrets.json")
+    sec.set_k2s_login("uzivatel", "heslo")
+    r.secrets = sec
+    logins = []
+    monkeypatch.setattr(ScriptedClient, "login", lambda self, u, p: (logins.append((u, p)), "tok1")[1], raising=False)
+    ScriptedClient.script = ["https://dl.example.test/f.rar"]
+    run_job(r, db, monkeypatch)                              # přepínač nezapnut: žádné přihlášení, dotaz bez tokenu
+    assert logins == [] and ScriptedClient.calls[0]["token"] is None
 
 
 def test_clearing_login_also_drops_token(tmp_path):
@@ -297,7 +312,7 @@ def test_wait_uses_time_wait_from_server(rt, monkeypatch, tmp_path):
     r, db = rt
     waits = []
 
-    async def fake_sleep(job, holder, seconds, stage):
+    async def fake_sleep(job, holder, seconds, stage, why=None):
         waits.append(seconds)
     monkeypatch.setattr(r, "_k2s_sleep", fake_sleep)
     ScriptedClient.script = [k2s.K2SError("čeká", 41, "wait", wait_seconds=300), "https://dl.example.test/f.rar"]
@@ -403,3 +418,62 @@ def test_renew_sends_one_new_captcha_and_answers_go_to_it(rt, monkeypatch):
         return await asyncio.wait_for(task, 5)
     ch, answer = asyncio.run(main())
     assert answer == "xyz" and ch.challenge == "CH2"
+
+
+def test_size_lookup_fills_queued_item_and_leaves_running_download_alone(rt, monkeypatch):
+    r, db = rt
+    running = db.add("https://k2s.cc/file/run111/a.mp4", status="running", kind="video", method="k2s")
+    db.update(running, downloaded=1000, total=5000, stage="download")
+    queued = db.add("https://k2s.cc/file/que222/b.mp4", status="queued", kind="video", method="k2s")
+    asked = []
+
+    def fake_info(fid):
+        asked.append(fid)
+        return {"name": "b.mp4", "size": 514850816, "available": True, "free": False, "type": "video/mp4", "duration": 631.8,
+                "width": 1280, "height": 720, "date": "2026-11-19 10:48:20", "thumb": "https://static-cache.k2s.cc/t/0.jpeg"}
+
+    monkeypatch.setattr(runner_mod, "_k2s_file_info", fake_info)
+    before = dict(db.get(running))
+    asyncio.run(r._k2s_size(db.get(queued)))
+    assert asked == ["que222"]                                   # zeptalo se jen na čekající položku
+    q = db.get(queued)
+    assert q["size_est"] == 514850816
+    assert json.loads(q["info"]) == {"k2s_avail": True, "k2s_free": False, "k2s_type": "video/mp4",
+                                     "k2s_date": "2026-11-19 10:48:20", "k2s_w": 1280}
+    assert q["duration"] == 631.8 and q["height"] == 720 and q["thumb_url"] == "https://static-cache.k2s.cc/t/0.jpeg"
+    assert dict(db.get(running)) == before                       # běžící stahování se nezměnilo
+    assert db.get(running)["status"] == "running"
+
+
+def test_size_lookup_failure_marks_item_and_does_not_retry(rt, monkeypatch):
+    r, db = rt
+    queued = db.add("https://k2s.cc/file/que333/b.mp4", status="queued", kind="video", method="k2s")
+
+    def boom(fid):
+        raise k2s.K2SError("síť", None, "network")
+
+    monkeypatch.setattr(runner_mod, "_k2s_file_info", boom)
+    asyncio.run(r._k2s_size(db.get(queued)))
+    assert "size_tried" in db.get(queued)["info"] and db.get(queued)["status"] == "queued"
+
+
+def test_tick_looks_up_size_of_waiting_k2s_item_once(rt, monkeypatch):
+    """Celý tick: čekající K2S položka dostane velikost a dostupnost; běžící stahování se nezmění ani nezačne znovu."""
+    r, db = rt
+    r.settings.update({"queue_previews": True})
+    running = db.add("https://k2s.cc/file/run111/a.mp4", status="running", kind="video", method="k2s")
+    queued = db.add("https://k2s.cc/file/que222/b.mp4", status="queued", kind="video", method="k2s")
+    asked = []
+    monkeypatch.setattr(runner_mod, "_k2s_file_info",
+                        lambda fid: asked.append(fid) or {"name": "b.mp4", "size": 3 * 1048576, "available": False, "free": None, "date": "2026-01-02 03:04:05"})
+    monkeypatch.setattr(r, "_k2s_busy", lambda: True)          # pruh K2S je obsazený: nové stahování nezačne
+    before = dict(db.get(running))
+
+    async def go():
+        await r.tick()
+        if r._prev_task:
+            await r._prev_task
+    asyncio.run(go())
+    assert asked == ["que222"]
+    assert db.get(queued)["size_est"] == 3 * 1048576 and json.loads(db.get(queued)["info"])["k2s_avail"] is False
+    assert dict(db.get(running)) == before

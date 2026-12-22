@@ -139,7 +139,8 @@ def test_import_skips_security_sensitive_keys(client):
     assert r.status_code == 200
     after = st.settings.all()
     assert after["sleep_min"] == 7
-    for k in ("proxy", "telegram_chat_id", "selftest_url", "cookies_mode"):
+    assert "proxy" not in after                        # obecná proxy byla odstraněna: neznámý klíč se tiše přeskočí
+    for k in ("telegram_chat_id", "selftest_url", "cookies_mode"):
         assert after[k] == before[k]
 
 

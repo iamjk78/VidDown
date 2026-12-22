@@ -25,7 +25,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
-from . import catalog, catalogpreview, netsafe, ocr, pagelist, schedule, storyboard, thumbs
+from . import catalog, catalogpreview, netsafe, pagelist, schedule, storyboard, thumbs
 from .resolvers import ResolveError, sniffer, ytdlp
 from .util import host_key, is_rate_limited
 
@@ -40,20 +40,16 @@ THUMB_BATCH = 4
 THUMB_GAP = 0.6                     # pauza mezi miniaturami/animacemi z téhož serveru (s)
 MIN_GAP = 1.0                       # nejmenší pauza mezi dotazy na stejný web (s), i když je v nastavení méně
 HOUR = 3600.0
-RATE_RE = re.compile(r"\b429\b|too many requests|rate.?limit|slow down", re.I)      # omezení dotazů: čekat, ne měnit adresu
 BLOCKED_RE = catalog.BLOCKED_RE
 SRC_SCAN_PAGES = 30                 # nejvýš tolik stránek výpisu zdroje při hledání animací
 THUMB_CANDIDATES = 10               # kolik kandidátů miniatury se zkusí, než se vzdá (největší varianty starším videím chybějí)
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp", ".gif")
 
 
-def detail_ctx(st, proxy: str | None = None):
-    """Kontext pro zjišťování podrobností: vždy video v nejlepší kvalitě, bez ohledu na „jen zvuk“ v nastavení. `proxy` přepíše
-    nastavenou proxy (záložní adresa)."""
+def detail_ctx(st):
+    """Kontext pro zjišťování podrobností: vždy video v nejlepší kvalitě, bez ohledu na „jen zvuk“ v nastavení."""
     c = st.runner.ctx()
     settings = {**c.settings, "audio_only": False, "quality": "max"}
-    if proxy:
-        settings["proxy"] = proxy
     try:
         return dataclasses.replace(c, settings=settings)
     except TypeError:
@@ -74,7 +70,7 @@ def looks_like_image(path: Path) -> bool:
     return head[:3] == b"\xff\xd8\xff" or head[:8] == b"\x89PNG\r\n\x1a\n" or head[:6] in (b"GIF87a", b"GIF89a") or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
 
 
-def download_thumb(folder: Path, item_id: int, urls: list[str], referer: str | None = None, proxy: str | None = None) -> str | None:
+def download_thumb(folder: Path, item_id: int, urls: list[str], referer: str | None = None) -> str | None:
     """Stáhne první použitelnou miniaturu ze seznamu a uloží ji jako `<id>.<přípona>` (starší soubor položky nahradí).
     Vrací název souboru, nebo None."""
     folder.mkdir(parents=True, exist_ok=True)
@@ -83,7 +79,7 @@ def download_thumb(folder: Path, item_id: int, urls: list[str], referer: str | N
         ext = suffix if suffix in IMAGE_EXTS else ".jpg"
         tmp = folder / f"{item_id}{ext}.{uuid.uuid4().hex[:8]}.part"           # vlastní soubor pro každé stažení (souběh s podrobnostmi)
         try:
-            if not thumbs.fetch(url, tmp, referer=referer, proxy=proxy) or not looks_like_image(tmp):
+            if not thumbs.fetch(url, tmp, referer=referer) or not looks_like_image(tmp):
                 continue
             final = folder / f"{item_id}{ext}"
             tmp.replace(final)
@@ -111,13 +107,13 @@ def anim_kind(head: bytes) -> str | None:
     return None
 
 
-def download_anim(folder: Path, item_id: int, url: str, max_bytes: int, referer: str | None = None, proxy: str | None = None) -> str | None:
+def download_anim(folder: Path, item_id: int, url: str, max_bytes: int, referer: str | None = None) -> str | None:
     """Stáhne animovaný náhled do složky miniatur jako `<id>.anim.<přípona>`. Adresa musí být veřejná (i po přesměrování), stahování
     má limit velikosti i celkového času. Soubor větší než `max_bytes` nebo s jiným obsahem (statický obrázek, HTML) se zahodí.
     Vrací název souboru, nebo None."""
     headers = {"User-Agent": thumbs.BROWSER_UA, "Referer": referer} if referer else {"User-Agent": thumbs.UA}
     try:
-        got = netsafe.fetch_limited(url, headers, max_bytes, proxy)
+        got = netsafe.fetch_limited(url, headers, max_bytes)
     except Exception as e:  # noqa: BLE001 - cokoli z cizí adresy (i InvalidURL) nesmí zastavit smyčku animací
         log.debug("animace %s: %s", url, e)
         return None
@@ -154,7 +150,6 @@ class DetailWorker:
         self._thumb_locks: dict[int, asyncio.Lock] = {}
         self.hits: dict[str, collections.deque] = {}  # web -> časy dotazů za poslední hodinu (strop dotazů)
         catalog.SCAN_GATE = self.scan_gate
-        self.used_fallback: dict[str, float] = {}     # web -> kdy naposledy pomohla záložní proxy
         self.cdn_next: dict[str, float] = {}          # server miniatur -> nejdřív kdy další stažení
         self.drop_at = float("-inf")                     # kdy naposledy proběhlo čištění „pomalých“ položek (při vypnutém prohlížeči)
         self.src_scanned: dict[int, int] = {}        # zdroj -> nejvyšší číslo videa bez animace při prohledání jeho stránek (nová videa = znovu)
@@ -176,7 +171,7 @@ class DetailWorker:
         base = max(MIN_GAP, float(s.get("catalog_gap") or 0)) * PERF_MULT.get(s.get("perf_mode"), 1.0)
         return base * random.uniform(0.7, 1.3)
 
-    # --- slušnost k cizím serverům: strop dotazů za hodinu a záložní proxy ------------------------------
+    # --- slušnost k cizím serverům: strop dotazů za hodinu ------------------------------
     def scan_gate(self, host: str) -> bool:
         """Další stránka seznamu: smí se, jen když web nepřekročil hodinový strop; dotaz se započítá."""
         if self.over_budget(host):
@@ -220,33 +215,10 @@ class DetailWorker:
         except Exception:  # noqa: BLE001
             return set()
 
-    def fallback_proxy(self) -> str | None:
-        fb = str(self.st.settings.get("catalog_proxy_fallback") or "").strip()
-        return fb if fb and fb != (self.st.settings.get("proxy") or "") else None
-
-    @staticmethod
-    def fallback_worthy(msg: str) -> bool:
-        """Chyba spojení nebo serveru, kde může pomoci jiná adresa; omezení (429) ne: tam se čeká."""
-        low = (msg or "").lower()
-        return not RATE_RE.search(low) and bool(re.search(r"timed out|timeout|connection|connect|reset|refused|unreachable|http 5|se nepodařilo načíst|failed to perform|temporary failure|network", low))
-
     async def _fetch_page(self, url: str, host: str, public_only: bool) -> tuple[str, str]:
-        """`pagelist.fetch` se započtením do stropu a jedním pokusem přes záložní proxy po chybě spojení (po pauze, ne při 429)."""
+        """`pagelist.fetch` se započtením do stropu dotazů."""
         self.note_request(host)
-        try:
-            return await pagelist.fetch(url, self.st.settings.all(), public_only=public_only)
-        except pagelist.PageError as e:
-            fb = self.fallback_proxy()
-            if not (fb and self.fallback_worthy(str(e))):
-                raise
-            await asyncio.sleep(self.gap())
-            self.note_request(host)
-            try:
-                res = await pagelist.fetch(url, {**self.st.settings.all(), "proxy": fb}, public_only=public_only)
-            except pagelist.PageError as e2:
-                raise pagelist.PageError(f"{e}; přes záložní proxy: {e2}") from e2
-            self.used_fallback[host] = time.monotonic()
-            return res
+        return await pagelist.fetch(url, self.st.settings.all(), public_only=public_only)
 
     def listing_busy(self) -> bool:
         return bool(self.db.query("select 1 from catalog_sources where status in ('queued','scanning') limit 1"))
@@ -318,19 +290,7 @@ class DetailWorker:
             return
         self.note_request(host)
         try:
-            try:
-                info = await ytdlp.full_info(item["url"], detail_ctx(self.st), timeout=90)
-            except ResolveError as e:
-                fb = self.fallback_proxy()
-                if not (e.kind == "network" and fb and self.fallback_worthy(str(e))):
-                    raise
-                await asyncio.sleep(self.gap())                           # pauza i před druhým pokusem; omezení (429) se touto cestou neobchází
-                self.note_request(host)
-                try:
-                    info = await ytdlp.full_info(item["url"], detail_ctx(self.st, proxy=fb), timeout=90)
-                except ResolveError as e2:
-                    raise ResolveError(f"{e}; přes záložní proxy: {e2}", e2.kind) from e2
-                self.used_fallback[host] = time.monotonic()
+            info = await ytdlp.full_info(item["url"], detail_ctx(self.st), timeout=90)
         except ResolveError as e:
             self._on_error(item, e.kind, str(e))
         except asyncio.CancelledError:
@@ -351,7 +311,7 @@ class DetailWorker:
         n = await asyncio.to_thread(_store_details, self.db, item, info, expect, urls)
         if n and urls and urls[0] != item.get("thumb_url"):      # jiná (obvykle lepší) miniatura než ze seznamu: nahradit
             async with self._thumb_lock(item["id"]):
-                name = await self._stored(download_thumb, item["id"], urls, thumbs.referer_of(item.get("url")), self.proxy())
+                name = await self._stored(download_thumb, item["id"], urls, thumbs.referer_of(item.get("url")))
             if name:
                 with self.db.conn() as c:
                     c.execute("update catalog_items set thumb_file=?, updated_at=? where id=? and state in ('new','queued')", (name, time.time(), item["id"]))
@@ -428,16 +388,7 @@ class DetailWorker:
             return
         self.note_request(host)
         try:
-            try:
-                sn = await sniffer.sniff(item["url"], detail_ctx(self.st))
-            except ResolveError as e0:
-                fb = self.fallback_proxy()
-                if not (e0.kind == "network" and fb and self.fallback_worthy(str(e0))):
-                    raise
-                await asyncio.sleep(self.gap())
-                self.note_request(host)
-                sn = await sniffer.sniff(item["url"], detail_ctx(self.st, proxy=fb))
-                self.used_fallback[host] = time.monotonic()
+            sn = await sniffer.sniff(item["url"], detail_ctx(self.st))
         except ResolveError as e:
             if e.kind == "network":
                 self._back_off(host, BACKOFF_FIRST, f"prohlížeč: {e}"[:140])
@@ -520,7 +471,7 @@ class DetailWorker:
                 if not cur or cur[0]["thumb_file"] is not None:         # mezitím ji uložil `_store` nebo položka zmizela
                     return
                 name = await self._stored(download_thumb, row["id"], [row["thumb_url"], *[a for a in alts if isinstance(a, str)]],
-                                               thumbs.referer_of(row.get("url")), self.proxy())
+                                               thumbs.referer_of(row.get("url")))
         except OSError as e:                                             # výpadek zápisu (třeba NAS): nejde o vadnou miniaturu, zůstane čekat na další pokus
             log.warning("katalog: miniaturu %s nejde uložit (%s), zkusí se znovu", row["id"], e)
             return
@@ -556,9 +507,6 @@ class DetailWorker:
             sql += " and anim_url not like 'sb:%'"
         return self.db.query(sql + " order by source_id, pos limit ?", (limit,))
 
-    def proxy(self) -> str | None:
-        return self.st.settings.get("proxy") or None
-
     def ffmpeg(self) -> str | None:
         """Cesta k ffmpeg ze správce enginů (jinak ffmpeg v PATH)."""
         try:
@@ -572,9 +520,9 @@ class DetailWorker:
         referer = thumbs.referer_of(row.get("url"))
         try:
             if storyboard.is_spec(row["anim_url"]):                   # storyboard: obrázky se složí ffmpegem do krátkého MP4
-                name = await self._stored(storyboard.build, row["id"], row["anim_url"], self.ffmpeg(), max_bytes, referer, self.proxy())
+                name = await self._stored(storyboard.build, row["id"], row["anim_url"], self.ffmpeg(), max_bytes, referer)
             else:
-                name = await self._stored(download_anim, row["id"], row["anim_url"], max_bytes, referer, self.proxy())
+                name = await self._stored(download_anim, row["id"], row["anim_url"], max_bytes, referer)
         except Exception:  # noqa: BLE001 - jedna vadná animace nesmí zastavit všechny ostatní
             log.exception("katalog: animace %s", row["id"])
             name = None
@@ -804,62 +752,20 @@ class DetailWorker:
                 continue
             await _sleep(stop, 3)
 
-    def pending_ocr(self, limit: int) -> list[dict]:
-        """Miniatury, ze kterých se ještě nečetl text. Položky bez miniatury (selhala) se označí jako bez textu."""
-        with self.db.conn() as c:
-            c.execute("update catalog_items set ocr_text='', ocr_norm='' where ocr_text is null and thumb_file = ''")
-        return self.db.query("select id, thumb_file from catalog_items where ocr_text is null and thumb_file is not null and thumb_file != '' "
-                             "order by id limit ?", (limit,))
-
-    async def _ocr_one(self, row: dict, exe: str, lang: str) -> None:
-        try:
-            text = await asyncio.to_thread(ocr.recognize, self.folder() / row["thumb_file"], exe, lang, self.ffmpeg())
-        except Exception as e:  # noqa: BLE001  – jedna nečitelná miniatura nesmí zastavit smyčku; označí se jako bez textu
-            log.warning("katalog: text v miniatuře %s se nepodařilo přečíst: %s", row["id"], e)
-            text = ""
-        await asyncio.to_thread(_set_ocr, self.db, row["id"], text)
-
-    async def ocr_loop(self, stop: asyncio.Event) -> None:
-        """Čte text v miniaturách (experimentální): jen při zapnutém nastavení a s nainstalovaným tesseractem; po malých dávkách."""
-        while not stop.is_set():
-            try:
-                rows, exe, lang = [], None, None
-                if self.st.settings.get("catalog_ocr"):
-                    exe = await asyncio.to_thread(ocr.binary)
-                    lang = await asyncio.to_thread(ocr.langs, exe) if exe else None
-                if lang and self.allowed_now() and await self.folder_ready():
-                    rows = await asyncio.to_thread(self.pending_ocr, 4)
-                for r in rows:
-                    if stop.is_set():
-                        break
-                    await self._ocr_one(r, exe, lang)
-                if rows:
-                    continue
-            except asyncio.CancelledError:
-                raise
-            except Exception:  # noqa: BLE001
-                log.exception("katalog: text v miniaturách")
-                await _sleep(stop, 5)
-                continue
-            await _sleep(stop, 5)
-
     # --- stav pro GUI -----------------------------------------------------------------------------
     def status(self) -> dict:
         r = self.db.query(
             "select sum(detail_state='pending') pending, sum(detail_state='slow') slow, sum(detail_state='done') done, sum(detail_state='failed') failed, "
             "sum(thumb_file is null and thumb_url is not null) thumbs_pending, sum(thumb_file = '') thumbs_failed, "
             "sum(anim_file is null and anim_url is not null and anim_url != '') anim_pending, sum(anim_url is null and detail_state='done') anim_scan, sum(anim_file is not null and anim_file != '') anim_have, "
-            "sum(anim_file = '') anim_failed, sum(detail_state='done' and published_at is null) no_date, sum(published_at > 0) have_date, "
-            "sum(ocr_text is null and thumb_file is not null and thumb_file != '') ocr_pending, sum(ocr_text != '') ocr_have "
+            "sum(anim_file = '') anim_failed, sum(detail_state='done' and published_at is null) no_date, sum(published_at > 0) have_date "
             "from catalog_items where +state in ('new','queued')")[0]
         now = time.monotonic()
         return {"pending": r["pending"] or 0, "slow": r["slow"] or 0, "done": r["done"] or 0, "failed": r["failed"] or 0,
                 "thumbs_pending": r["thumbs_pending"] or 0, "thumbs_failed": r["thumbs_failed"] or 0,
                 "anim_pending": r["anim_pending"] or 0, "anim_scan": r["anim_scan"] or 0, "anim_have": r["anim_have"] or 0, "anim_failed": r["anim_failed"] or 0, "no_date": r["no_date"] or 0, "have_date": r["have_date"] or 0,
-                "ocr_pending": r["ocr_pending"] or 0, "ocr_have": r["ocr_have"] or 0, "ocr_available": ocr.binary() is not None,
                 "paused": self.paused(), "waiting_for_lists": self.listing_busy(), "active_hosts": sorted(self.active),
                 "limited": sorted(self.limited_hosts()),
-                "fallback_hosts": sorted(h for h, t in self.used_fallback.items() if now - t < 600),
                 "backoff": [{"host": h, "seconds": int(b["until"] - now), "reason": b["reason"]} for h, b in sorted(list(self.backoff.items()))
                             if b["until"] > now]}
 
@@ -878,11 +784,6 @@ def _store_details(db, item: dict, info: dict, expect: str, urls: list) -> int:
             (ytdlp.best_height(info), ytdlp.size_estimate(info), info.get("duration"), title, channel, urls[0] if urls else None,
              json.dumps(urls[1:1 + catalog.THUMB_ALTS_MAX]) if len(urls) > 1 else None, catalog.anim_source(info), catalog.published_ts(info),
              catalog.norm(f"{title or item['title'] or ''} {channel or item['channel'] or ''}"), time.time(), item["id"], expect)).rowcount
-
-
-def _set_ocr(db, item_id: int, text: str) -> None:
-    with db.conn() as c:
-        c.execute("update catalog_items set ocr_text=?, ocr_norm=? where id=? and ocr_text is null", (text, catalog.norm(text), item_id))
 
 
 def _set_thumb_file(db, item_id: int, name: str | None) -> None:
@@ -963,4 +864,4 @@ def refill_dates(db, source: int | None = None) -> dict:
 async def task(st, stop: asyncio.Event) -> None:
     w = getattr(st, "catalog_details", None) or DetailWorker(st)
     st.catalog_details = w
-    await asyncio.gather(w.run(stop), w.thumbs_loop(stop), w.pages_loop(stop), w.ocr_loop(stop))
+    await asyncio.gather(w.run(stop), w.thumbs_loop(stop), w.pages_loop(stop))

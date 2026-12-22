@@ -21,11 +21,11 @@ from starlette.background import BackgroundTask
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, appupdate, autobackup, backup, catalog, catalogdetails, pagelist, schedule, server_captcha, server_ocr, subscriptions, thumbs, updater
+from . import __version__, appupdate, autobackup, backup, catalog, catalogdetails, pagelist, schedule, subscriptions, thumbs, updater
 from .resolvers import cookiepolicy, k2s
 from .config import DEFAULTS, CHOICES, cookies_path
 from .probe import probe_url
-from .util import check_dir_writable, env_flag, extract_urls, host_key, in_docker, in_schedule, mask_proxy, sanitize_filename
+from .util import check_dir_writable, env_flag, extract_urls, host_key, in_docker, in_schedule, sanitize_filename
 
 WEB = Path(__file__).parent / "web"
 
@@ -51,6 +51,12 @@ def job_out(j: dict) -> dict:
             o["count"] = json.loads(j["info"]).get("count")
         except (json.JSONDecodeError, AttributeError):
             pass
+    if j.get("method") == "k2s" and j.get("info") and '"k2s_' in str(j["info"]):
+        try:
+            inf = json.loads(j["info"]) if isinstance(j["info"], str) else j["info"]
+            o.update({k: v for k, v in inf.items() if k.startswith("k2s_")})
+        except (json.JSONDecodeError, AttributeError):
+            pass
     return o
 
 
@@ -72,7 +78,6 @@ def create_app(app_state) -> FastAPI:
             return True
         return hmac.compare_digest(req.cookies.get("vd_session", ""), token())
 
-    thumbs.PROXY = S.settings.get("proxy") or None
     extra_hosts = {h.strip().lower() for h in os.environ.get("VIDDOWN_ALLOWED_HOSTS", "").split(",") if h.strip()}
 
     def host_ok(host_header: str) -> bool:
@@ -854,7 +859,7 @@ def create_app(app_state) -> FastAPI:
         if not isinstance(body, dict) or body.get("action") not in ("remove", "download"):
             raise HTTPException(400, "Neznámá akce.")
         try:
-            ids = await asyncio.to_thread(catalog.select_ids, S.db, body, bool(S.settings.get("catalog_ocr")))
+            ids = await asyncio.to_thread(catalog.select_ids, S.db, body)
         except ValueError as e:
             raise HTTPException(400, f"Neplatný výběr: {e}")
         expect = body.get("expect")
@@ -942,11 +947,10 @@ def create_app(app_state) -> FastAPI:
 
     @app.get("/api/catalog/items")
     async def catalog_items(source: int = 0, q: str = "", res: str = "", state: str = "", sort: str = "pos", dir: str = "asc",
-                            limit: int = 100, offset: int = 0, anim: str = "", age: str = "", dur: str = "", ocr: str = ""):
+                            limit: int = 100, offset: int = 0, anim: str = "", age: str = "", dur: str = ""):
         split = lambda v: [x for x in v.split(",") if x]  # noqa: E731
         source = source if source < 2 ** 62 else -1          # mimo rozsah databáze: nic nevyhovuje
-        return await asyncio.to_thread(catalog.query_items, S.db, source or None, q, split(res), split(state), sort, dir, limit, offset, split(anim), age, split(dur),
-                                       split(ocr), bool(S.settings.get("catalog_ocr")))
+        return await asyncio.to_thread(catalog.query_items, S.db, source or None, q, split(res), split(state), sort, dir, limit, offset, split(anim), age, split(dur))
 
     # --- aktualizace aplikace zevnitř -----------------------------------------------------------
     async def _app_call(fn, *a, **kw):
@@ -1143,8 +1147,6 @@ def create_app(app_state) -> FastAPI:
             t = asyncio.get_running_loop().create_task(asyncio.to_thread(catalog.move_thumbs, old_thumbs, new_thumbs))
             bg_tasks.add(t)
             t.add_done_callback(bg_tasks.discard)
-        if "proxy" in changes:
-            thumbs.PROXY = S.settings.get("proxy") or None
         if "telegram_chat_id" in changes and S.bot:
             S.bot.reload()
         return settings_out()
@@ -1225,9 +1227,6 @@ def create_app(app_state) -> FastAPI:
     @app.get("/api/settings/export")
     async def export_settings():
         out = S.settings.export()
-        for k in ("proxy", "catalog_proxy_fallback"):                    # heslo v adrese proxy do souboru nepatří (import proxy stejně nepřebírá)
-            if isinstance(out.get(k), str):
-                out[k] = mask_proxy(out[k])
         return Response(json.dumps(out, indent=2, ensure_ascii=False), media_type="application/json",
                         headers={"Content-Disposition": 'attachment; filename="viddown-settings.json"'})
 
@@ -1243,9 +1242,8 @@ def create_app(app_state) -> FastAPI:
         locked = S.settings.locked_keys()
         if not isinstance(d, dict):
             raise HTTPException(400, "Neplatný soubor nastavení.")
-        # cizí soubor nesmí změnit zdroj aktualizací, dostupnost ze sítě, proxy (přesměrování provozu), Telegram ani adresu kontrolního videa
-        skip = {"network_access", "app_update_repo", "app_update_mode", "proxy", "telegram_chat_id", "selftest_url", "cookies_mode",
-                "catalog_proxy_fallback"}
+        # cizí soubor nesmí změnit zdroj aktualizací, dostupnost ze sítě, Telegram ani adresu kontrolního videa
+        skip = {"network_access", "app_update_repo", "app_update_mode", "telegram_chat_id", "selftest_url", "cookies_mode"}
         if in_docker():
             skip |= {"port", "host"}                                           # mapování portů a healthcheck kontejneru mají pevný port
         changes = {k: v for k, v in d.items() if k in DEFAULTS and k not in locked and k not in skip}
@@ -1440,10 +1438,6 @@ def create_app(app_state) -> FastAPI:
             raise HTTPException(400, msg)
         return {"ok": True}
 
-    # ------------------------------------------------------------ menu OCR (sekce 32 plánu)
-    server_ocr.register(app, S)
-    server_captcha.register(app, S)
-
     # ------------------------------------------------------------ statické soubory
     app.mount("/static", StaticFiles(directory=WEB), name="static")
 
@@ -1451,7 +1445,7 @@ def create_app(app_state) -> FastAPI:
     async def index():
         # odkazy na JS a CSS dostanou číslo verze podle obsahu, takže prohlížeč nikdy nepoužije starou kopii
         html = (WEB / "index.html").read_text(encoding="utf-8")
-        for name in ("app.js", "app.css", "ocr.js", "ocr.css", "captcha.js"):
+        for name in ("app.js", "app.css"):
             v = hashlib.md5((WEB / name).read_bytes()).hexdigest()[:10]
             html = html.replace(f"/static/{name}", f"/static/{name}?v={v}")
         return Response(html, media_type="text/html", headers={"Cache-Control": "no-cache"})

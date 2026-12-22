@@ -144,13 +144,12 @@ def test_cross_site_requests_to_the_api_are_refused(client):
     assert c.get("/api/state", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
 
 
-def test_proxy_password_is_masked_in_exports_and_helper(client):
+def test_url_password_is_masked_by_helper_and_export_has_no_proxy(client):
     assert util.mask_proxy("socks5://user:tajne@proxy.example:1080") == "socks5://user:***@proxy.example:1080"
     assert util.mask_proxy("http://proxy.example:3128") == "http://proxy.example:3128"
     c, st = client
-    st.settings.update({"proxy": "socks5://user:tajne@proxy.example:1080"})
     out = c.get("/api/settings/export").json()
-    assert "tajne" not in json.dumps(out) and out["proxy"].endswith("@proxy.example:1080")
+    assert "proxy" not in out and "catalog_proxy_fallback" not in out          # obecná i záložní proxy byly odstraněny
 
 
 def test_bulk_cancel_removes_queued_items_and_ignores_unknown_ids(client):

@@ -284,6 +284,8 @@ create table if not exists captcha_archive(
 create index if not exists captcha_archive_created on captcha_archive(created_at);
 """
 
+# Migrace 12–15 (OCR a archiv captch) zůstaly kvůli číslování a existujícím databázím; funkce byly odstraněny a tabulky
+# ocr_*, captcha_archive a sloupce catalog_items.ocr_* se už nepoužívají (nemažou se: návrat na starší verzi zůstává možný).
 MIGRATIONS: list[tuple[int, object]] = [
     (1, SCHEMA),   # základní schéma (VidDown 0.1.0)
     (2, SUBSCRIPTIONS_V2),   # odběry

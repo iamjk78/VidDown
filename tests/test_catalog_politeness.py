@@ -1,4 +1,4 @@
-"""Katalog: slušnost k zdrojovým serverům – minimální pauza, strop dotazů za hodinu, záložní proxy jen po chybě spojení."""
+"""Katalog: slušnost k zdrojovým serverům – minimální pauza, strop dotazů za hodinu, bez záložní proxy."""
 import asyncio
 import time
 
@@ -54,39 +54,28 @@ def test_capped_host_is_skipped_when_picking_work(st, fake, info):
     assert w.pick() is None                                                                     # web je na stropu: nic se nevybere
 
 
-# --- záložní proxy -------------------------------------------------------------------------------------------
-def test_fallback_worthy_only_for_connection_and_server_errors_not_rate_limits():
-    w = cd.DetailWorker
-    for ok in ("Connection timed out after 20001 ms", "HTTP 503", "stránku se nepodařilo načíst: boom", "Failed to perform, curl: (28)", "connection reset by peer"):
-        assert w.fallback_worthy(ok), ok
-    for no in ("HTTP 429 Too Many Requests", "Too many requests", "rate limit exceeded", "HTTP 403 Forbidden", "Video unavailable", "Sign in to confirm"):
-        assert not w.fallback_worthy(no), no
-
-
-def test_details_retry_once_through_the_fallback_proxy_after_a_connection_error(st, fake, info, monkeypatch):
+# --- bez záložní proxy: chyba se nezkouší přes jinou adresu ------------------------------------------------
+def test_connection_error_in_details_is_not_retried_through_another_address(st, fake, info, monkeypatch):
     with_anims(st, fake, {"a": None})
     with st.db.conn() as c:
         c.execute("update catalog_items set detail_state='pending'")
-    w = worker(st, catalog_proxy_fallback="socks5://127.0.0.1:1080", proxy="http://main.example:3128")
+    w = worker(st)
     used = []
 
     async def full_info(url, ctx, timeout=90):
         used.append(ctx.settings.get("proxy"))
-        if ctx.settings.get("proxy") != "socks5://127.0.0.1:1080":
-            raise ResolveError("Connection timed out after 20001 ms", "network")
-        return {"title": "T", "duration": 10}
+        raise ResolveError("Connection timed out after 20001 ms", "network")
     monkeypatch.setattr(cd.ytdlp, "full_info", full_info)
     asyncio.run(w.process(st.db.query("select * from catalog_items")[0]))
-    assert used == ["http://main.example:3128", "socks5://127.0.0.1:1080"]                      # nejdřív hlavní adresa, jednou záložní
-    assert st.db.query("select detail_state from catalog_items")[0]["detail_state"] == "done"
-    assert "example.com" in w.status()["fallback_hosts"]
+    assert used == [None]                                                                       # jediný pokus, žádná proxy
+    assert "fallback_hosts" not in w.status()
 
 
 def test_rate_limit_is_not_retried_through_another_address_but_waits(st, fake, info, monkeypatch):
     with_anims(st, fake, {"a": None})
     with st.db.conn() as c:
         c.execute("update catalog_items set detail_state='pending'")
-    w = worker(st, catalog_proxy_fallback="socks5://127.0.0.1:1080")
+    w = worker(st)
     used = []
 
     async def full_info(url, ctx, timeout=90):
@@ -98,36 +87,25 @@ def test_rate_limit_is_not_retried_through_another_address_but_waits(st, fake, i
     assert "example.com" in w.backoff and st.db.query("select detail_state from catalog_items")[0]["detail_state"] == "pending"
 
 
-def test_page_fetch_falls_back_once_and_reports_both_errors(st, monkeypatch):
-    w = worker(st, catalog_proxy_fallback="http://fb.example:3128")
+def test_page_fetch_is_tried_once_without_proxy(st, monkeypatch):
+    w = worker(st)
     calls = []
 
     async def fetch(url, settings=None, timeout=30, **kw):
-        calls.append((settings or {}).get("proxy") or "")
+        calls.append((settings or {}).get("proxy"))
         raise pagelist.PageError("stránku se nepodařilo načíst: timed out")
     monkeypatch.setattr(cd.pagelist, "fetch", fetch)
     with pytest.raises(pagelist.PageError) as e:
         asyncio.run(w._fetch_page("https://example.com/x", "example.com", False))
-    assert calls == ["", "http://fb.example:3128"] and "záložní proxy" in str(e.value)
-    calls.clear()
-
-    async def fetch429(url, settings=None, timeout=30, **kw):
-        calls.append(1)
-        raise pagelist.PageError("stránka vrací chybu HTTP 429")
-    monkeypatch.setattr(cd.pagelist, "fetch", fetch429)
-    with pytest.raises(pagelist.PageError):
-        asyncio.run(w._fetch_page("https://example.com/x", "example.com", False))
-    assert len(calls) == 1                                                                      # omezení: bez druhé adresy
+    assert calls == [None] and "záložní proxy" not in str(e.value)
 
 
-def test_fallback_setting_validation_and_hour_limit_range(data):
+def test_removed_proxy_settings_are_rejected_and_hour_limit_range(data):
     s = Settings()
-    s.update({"catalog_proxy_fallback": " socks5://127.0.0.1:1080 "})
-    assert s.get("catalog_proxy_fallback") == "socks5://127.0.0.1:1080"
-    s.update({"catalog_proxy_fallback": ""})
-    for bad in ("ftp://x.example", "has space:1", "socks5://"):
+    for key in ("proxy", "catalog_proxy_fallback"):
         with pytest.raises(ValueError):
-            s.update({"catalog_proxy_fallback": bad})
+            s.update({key: "socks5://127.0.0.1:1080"})
+        assert key not in s.all()
     s.update({"catalog_hour_limit": 0})
     s.update({"catalog_hour_limit": 600})
     for bad in (10, 6000, -1):

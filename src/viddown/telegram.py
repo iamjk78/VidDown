@@ -19,10 +19,6 @@ from .util import extract_urls, fmt_bytes
 
 log = logging.getLogger("viddown.telegram")
 API = "https://api.telegram.org/bot{token}/{method}"
-FILE_API = "https://api.telegram.org/file/bot{token}/{path}"
-OCR_MAX_BYTES = 20 * 1024 * 1024        # víc bot přes getFile nestáhne
-OCR_REPLY_CHARS = 3800                  # přečtený text v odpovědi (zpráva má nejvýš 4096 znaků)
-OCR_NOTIFY_WAIT = 600                   # s: jak dlouho výsledek OCR čeká na obnovení spojení bota, než se zahodí
 
 
 class TelegramBot:
@@ -259,16 +255,6 @@ class TelegramBot:
             return
         if not self.sender_ok(msg["chat"], msg.get("from")):                 # skupina: jen povolení uživatelé
             return
-        if self._ocr_image(msg):                                            # obrázek jde do OCR (popisek není odpověď na captchu)
-            caption = msg.get("caption") or ""
-            urls = self._msg_urls({"caption_entities": msg.get("caption_entities") or []}, caption)
-            try:
-                await self._ocr_receive(msg, chat, quiet_off=bool(urls))
-            except Exception:  # noqa: BLE001 - odkaz z popisku se má zpracovat i po chybě OCR
-                log.exception("OCR obrázek z Telegramu")
-            if urls:                                                          # odkaz v popisku se stáhne jako dřív
-                await self._add_urls(chat, msg, urls)
-            return
         text = msg.get("text") or msg.get("caption") or ""
         if await self._captcha_answer(msg, text):                            # odpověď na captchu Keep2Share (viz _captcha_answer)
             return
@@ -316,143 +302,6 @@ class TelegramBot:
             jid, new = self.runner.add(url, source="telegram", tg_chat=chat, tg_msg=str(m["message_id"]))
             if not new:
                 await self.edit(chat, m["message_id"], f"{url}\n{t(L, 'already')}")
-
-    # ------------------------------------------------------------ OCR obrázků
-    @staticmethod
-    def _ocr_image(msg: dict) -> dict | None:
-        """Obrázek ve zprávě: největší verze fotky, nebo soubor typu image/*. Vrací {file_id, file_unique_id, file_size}."""
-        photos = [p for p in msg.get("photo") or [] if isinstance(p, dict) and p.get("file_id")]
-        if photos:
-            return max(photos, key=lambda p: (p.get("width") or 0) * (p.get("height") or 0) or p.get("file_size") or 0)
-        doc = msg.get("document") or {}
-        if doc.get("file_id") and str(doc.get("mime_type") or "").lower().startswith("image/"):
-            return doc
-        return None
-
-    def _ocr_title(self, msg: dict) -> str:
-        cap = msg.get("caption") or ""
-        for u in extract_urls(cap):
-            cap = cap.replace(u, " ")
-        cap = " ".join(cap.split())
-        if cap:
-            return cap[:200]
-        when = time.localtime(msg.get("date") or time.time())
-        return "Telegram " + time.strftime("%d. %m. %Y %H:%M", when)
-
-    async def _ocr_receive(self, msg: dict, chat: str, quiet_off: bool = False) -> None:
-        """Stáhne obrázek ze zprávy a zařadí ho do fronty OCR. Odpověď bota se po přečtení upraví na výsledek.
-        `quiet_off`: při vypnutém OCR nic nehlásit (zpráva má odkaz, který se stáhne, takže obrázek byl jen náhled)."""
-        L = self.lang()
-        img = self._ocr_image(msg) or {}
-        st = getattr(self, "app", None)
-        reply = {"reply_to_message_id": msg["message_id"]}
-        if not self.settings.get("ocr_telegram", True) or st is None:
-            if not quiet_off:
-                await self.send(t(L, "ocr_off"), chat, **reply)
-            return
-        if int(img.get("file_size") or 0) > OCR_MAX_BYTES:
-            await self.send(t(L, "ocr_too_big"), chat, **reply)
-            return
-        m = await self.send(t(L, "ocr_receiving"), chat, **reply)
-        if not m:
-            return
-        mid = m["message_id"]
-        try:
-            res = await self._ocr_store(msg, chat, mid, img, st)
-        except Exception as e:  # noqa: BLE001 - odpověď nesmí zůstat na „přijímám“
-            log.exception("OCR obrázek z Telegramu")
-            await self.edit(chat, mid, t(L, "ocr_failed", err=str(e)[:200] or type(e).__name__))
-            return
-        if res is None:
-            return
-        if res == "ok":
-            await self.edit(chat, mid, t(L, "ocr_received"))         # záznam vznikne až skenerem; výsledek přijde později
-        elif res == "dup":
-            await self.edit(chat, mid, t(L, "ocr_dup"))
-        else:
-            await self.edit(chat, mid, t(L, "ocr_failed", err=t(L, "ocr_bad_image")))
-
-    async def _ocr_store(self, msg: dict, chat: str, mid: int, img: dict, st) -> str | None:
-        """Stáhne obrázek a uloží ho do New_pictures (skener ho pak přesune a zařadí). Vrací "ok" | "dup" | "fail",
-        None = stažení selhalo (odpověď už je upravená)."""
-        from . import ocrjobs
-        L = self.lang()
-        try:
-            info = await self.call("getFile", file_id=img["file_id"])
-            if int(info.get("file_size") or 0) > OCR_MAX_BYTES or not info.get("file_path"):
-                raise RuntimeError(t(L, "ocr_too_big"))
-            r = await self._client.get(FILE_API.format(token=self._token, path=info["file_path"]), timeout=60)
-            if r.status_code != 200 or not r.content or len(r.content) > OCR_MAX_BYTES:
-                raise RuntimeError(f"HTTP {r.status_code}")
-        except Exception as e:  # noqa: BLE001
-            log.warning("OCR obrázek z Telegramu: %s", e)
-            await self.edit(chat, mid, t(L, "ocr_failed", err=str(e)[:200]))
-            return None
-        return await asyncio.to_thread(ocrjobs.telegram_drop, st, r.content, chat, mid,
-                                       img.get("file_unique_id") or "", self._ocr_title(msg))
-
-    async def on_ocr_finished(self, row: dict) -> None:
-        """Volá worker OCR po dokončení záznamu z Telegramu: odpověď bota se upraví na přečtený text (nebo chybu)."""
-        from . import ocrjobs
-        target = ocrjobs.telegram_target(row)
-        if not target or target[0] != self.chat():
-            return
-        end = time.monotonic() + OCR_NOTIFY_WAIT                         # bot se možná zrovna připojuje: výsledek počká
-        while self.state != "ok" or not self._client or not self._token:
-            if time.monotonic() >= end or self.state == "off":
-                log.info("OCR: výsledek záznamu %s se do Telegramu nedoručil (bot není připojený)", row.get("id"))
-                return
-            await asyncio.sleep(2)
-        L = self.lang()
-        if row["state"] == "done":
-            if not self.settings.get("ocr_telegram_reply", True):
-                body = t(L, "ocr_done_short", id=row["id"])
-            else:
-                text = (row.get("text") or "").strip()
-                if not text:
-                    body = t(L, "ocr_empty", id=row["id"])
-                else:
-                    conf = row.get("confidence")
-                    conf_s = f"{conf:.0f}" if isinstance(conf, (int, float)) else "?"
-                    body = t(L, "ocr_done", id=row["id"], conf=conf_s) \
-                        + "\n\n" + text[:OCR_REPLY_CHARS] + ("\n…" + t(L, "ocr_cut") if len(text) > OCR_REPLY_CHARS else "")
-                    if await self._send_ocr_picture(target, row, text, conf_s):
-                        body = t(L, "ocr_done_short", id=row["id"])     # text je v popisku fotky, zpráva se jen zkrátí
-        elif row["state"] == "cancelled":
-            body = t(L, "ocr_cancelled", id=row["id"])
-        else:
-            body = t(L, "ocr_failed", err=(row.get("error") or "")[:200])
-        await self.edit(target[0], target[1], body)
-
-    async def _send_ocr_picture(self, target: tuple, row: dict, text: str, conf: str) -> bool:
-        """Pošle obrázek, ze kterého se text četl, jako odpověď na zprávu z Telegramu; přečtený text je v popisku (limit 1024 znaků,
-        zbytek jde jako další zpráva). False = obrázek není k dispozici nebo odeslání selhalo (text se pak pošle v běžné zprávě)."""
-        from . import ocrjobs
-        st = getattr(self, "app", None)
-        if st is None or not ocrjobs.picture_ok(row.get("picture")):
-            return False
-        path = ocrjobs.picture_path(st.data, row["picture"])
-        if not path.is_file():
-            return False
-        head = t(self.lang(), "ocr_done", id=row["id"], conf=conf) + "\n"
-        if isinstance(row.get("moved_at"), (int, float)):                  # od přesunu obrázku do Processed_picture
-            head += t(self.lang(), "ocr_took", sec=f"{time.time() - row['moved_at']:.1f}") + "\n"
-        head += "\n"
-        room = 1000 - len(head)
-        caption = head + text[:room] + ("…" if len(text) > room else "")
-        try:
-            data = await asyncio.to_thread(path.read_bytes)
-            r = await self._client.post(API.format(token=self._token, method="sendPhoto"),
-                                        data={"chat_id": target[0], "caption": caption, "reply_to_message_id": target[1]},
-                                        files={"photo": (path.name, data, "image/jpeg")}, timeout=60)
-            if not r.json().get("ok"):
-                return False
-        except Exception as e:  # noqa: BLE001 - chyba fotky nesmí zrušit výsledek OCR
-            log.warning("OCR: fotku ke čtení nejde poslat: %s", e)
-            return False
-        if len(text) > room:
-            await self.send(text[room:room + OCR_REPLY_CHARS], target[0])
-        return True
 
     # ------------------------------------------------------------ aktualizace aplikace
     async def _app_status(self, check: bool = True) -> None:
@@ -574,6 +423,14 @@ class TelegramBot:
             await self.send(t(self.lang(), "done_job", title=job.get("title") or job["url"], path=job.get("filepath") or ""))
 
     async def on_notice(self, kind: str, **kw) -> None:
+        if kind == "k2s_wait":
+            job, sec = kw.get("job") or {}, int(kw.get("seconds") or 0)
+            left = f"{sec // 3600} h {sec % 3600 // 60} min" if sec >= 3600 else f"{sec // 60} min {sec % 60} s" if sec >= 60 else f"{sec} s"
+            cs = self.lang() == "cs"
+            await self.send(f"⏳ Keep2Share: položka #{job.get('id')} {job.get('title') or ''}\n"
+                            f"{'Důvod' if cs else 'Reason'}: {kw.get('text', '')}\n"
+                            f"{'Délka čekání' if cs else 'Wait'}: {left}")
+            return
         if kind == "cookies":
             await self.send(("⚠️ Fronta pozastavena: cookies nejdou načíst ({e}). Opravte nastavení cookies a frontu obnovte v GUI."
                              if self.lang() == "cs" else "⚠️ Queue paused: cookies can't be loaded ({e}). Fix the cookie settings and resume the queue in the GUI.")

@@ -103,7 +103,7 @@ def _filter(spec: dict, frames: list[tuple[int, int, int]], used: list[int], wid
     return ";".join(parts) + ";" + "".join(labels) + f"concat=n={len(frames)}:v=1:a=0,setpts=N/({FPS}*TB)[v]"
 
 
-def build(folder: Path, item_id: int, value: str, ffmpeg: str | None, max_bytes: int, referer: str | None = None, proxy: str | None = None) -> str | None:
+def build(folder: Path, item_id: int, value: str, ffmpeg: str | None, max_bytes: int, referer: str | None = None) -> str | None:
     """Stáhne obrázky storyboardu a složí z nich `<id>.anim.mp4`. Vrací název souboru, nebo None (špatná specifikace, chybí
     ffmpeg, obrázek se nepodařilo stáhnout, výsledek nad limit)."""
     spec = parse(value)
@@ -118,7 +118,7 @@ def build(folder: Path, item_id: int, value: str, ffmpeg: str | None, max_bytes:
     try:
         headers = {"User-Agent": thumbs.BROWSER_UA, "Referer": referer} if referer else {"User-Agent": thumbs.UA}
         for s in used:                                                       # veřejné adresy, ruční přesměrování, limit velikosti a času
-            got = netsafe.fetch_limited(spec["u"][s], headers, MAX_SHEET_BYTES, proxy)
+            got = netsafe.fetch_limited(spec["u"][s], headers, MAX_SHEET_BYTES)
             if got is None or got[0] != 200 or not got[2] or not _is_image(got[2][:16]):
                 return None
             sheets[s].write_bytes(got[2])

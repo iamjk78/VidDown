@@ -105,9 +105,10 @@ def test_public_address_is_pinned_and_transport_is_used(monkeypatch):
     monkeypatch.delenv("VIDDOWN_ALLOW_PRIVATE_PREVIEW", raising=False)
     _fake_dns(monkeypatch, ["93.184.216.34"])
     assert netsafe._pin_address("public.example") == "93.184.216.34"
-    kw = netsafe.client_kw(None)
+    kw = netsafe.client_kw()
     assert isinstance(kw["transport"], netsafe._PinnedTransport)
-    assert "transport" not in netsafe.client_kw("http://proxy.example:3128")
+    assert isinstance(netsafe.client_kw(asynchronous=True)["transport"], netsafe._PinnedAsyncTransport)
+    assert set(kw) == {"transport"}                                   # obecná proxy byla odstraněna: vždy přímo přes ověřenou adresu
 
 
 # --- pomalý NAS nesmí zastavit frontu po jediné odpovědi --------------------------------------------

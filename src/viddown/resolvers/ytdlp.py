@@ -57,8 +57,6 @@ def base_cmd(ctx: Ctx) -> list[str]:
         cmd += ["--cookies", str(ctx.cookies_file)]
     elif s.get("cookies_mode") == "browser" and not ctx.no_cookies:
         cmd += ["--cookies-from-browser", s.get("cookies_browser") or "chrome"]
-    if s.get("proxy"):
-        cmd += ["--proxy", s["proxy"]]
     return cmd
 
 
@@ -264,10 +262,7 @@ async def _download(url, info, ctx: Ctx, staging: Path, name: str, rate_bps, on_
     for f in (info or {}).get("requested_formats") or []:
         parts[str(f.get("format_id"))] = [0, int(f.get("filesize") or f.get("filesize_approx") or 0)]
 
-    masked, nxt = [], False
-    for c in cmd:                                           # heslo proxy se do logu nesmí dostat ani bez schématu; adresy videí s údaji také
-        masked.append(mask_proxy(c) if nxt or ("@" in c and "://" in c) else c)
-        nxt = c == "--proxy"
+    masked = [mask_proxy(c) if "@" in c and "://" in c else c for c in cmd]    # adresy videí s přihlašovacími údaji se do logu nedostanou
     log.debug("yt-dlp cmd: %s", masked)
     holder.check()
     proc = await spawn_proc(*cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT)

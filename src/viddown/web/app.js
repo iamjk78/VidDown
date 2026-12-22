@@ -41,7 +41,7 @@ const ICONS = {
 };
 const ic = (n, s = 16) => `<svg class="ic" width="${s}" height="${s}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[n] || ''}</svg>`;
 
-const App = { qsel: new Set(), qshown: [], view: 'queue', session: null, st: null, settings: null, engines: null, hist: { items: [], q: '', status: '', days: 30, offset: 0 },
+const App = { qsel: new Set(), qshown: [], view: 'queue', session: null, st: null, settings: null, engines: null, hist: { items: [], q: '', status: '', days: 1, offset: 0 },
   expanded: new Set(), drag: null, es: null, timer: null, wizardShown: false, args: [], subFilter: null, subReady: false, thumbBad: new Set() };
 /* miniatura, která se nenačetla, se v tomto prohlížeči znovu nežádá (jinak by se při každé aktualizaci stavu opakoval dotaz) */
 document.addEventListener('error', e => {
@@ -93,6 +93,7 @@ async function copyText(t) {                                                   /
   try { await navigator.clipboard.writeText(t); return true; } catch (e) { /* bez práv nebo bez HTTPS */ }
   try { const a = document.createElement('textarea'); a.value = t; a.style.cssText = 'position:fixed;opacity:0'; document.body.appendChild(a); a.select(); const ok = document.execCommand('copy'); a.remove(); return ok; } catch (e) { return false; }
 }
+const fmtMB = n => (Math.round(n / 1048576 * 10) / 10).toLocaleString(LANG === 'cs' ? 'cs-CZ' : 'en-US') + ' MB';
 const fmtSpeed = b => b ? fmtBytes(b) + '/s' : '—';
 function fmtDur(s) { if (s == null) return ''; s = Math.round(s); const h = Math.floor(s / 3600), m = Math.floor(s % 3600 / 60), x = s % 60; return h ? `${h}:${String(m).padStart(2, '0')}:${String(x).padStart(2, '0')}` : `${m}:${String(x).padStart(2, '0')}`; }
 function fmtDate(ts) {
@@ -182,7 +183,6 @@ function onState() {
   if (App.view === 'catalog') catPaintBanner();
   if (App.view === 'queue' && !App.drag) renderQueueDyn();
   if (App.view === 'subs' && !App.args.length) renderSubsDyn();
-  if (App.view === 'ocr' && window.ocrTick) window.ocrTick();
   if (App.view === 'sub') {
     if (!App.subReady) renderSub();
     else { updateSubHead(); if (App.subFilter && !App.drag) renderQueueDyn(); }
@@ -198,7 +198,7 @@ function render() {
   renderSide();
   const freshSettings = async () => { const r = await act(() => api('/api/settings')); if (r) App.settings = r; if (App.view === 'settings') renderSettings(); };
   const views = { queue: renderQueue, history: () => renderHistory(), subs: () => (App.args[0] === 'new' ? renderSubNew() : renderSubs()), sub: renderSub, stats: renderStats,
-    settings: freshSettings, engines: renderEngines, help: renderHelp, catalog: renderCatalog, ocr: () => (window.renderOcr ? window.renderOcr() : renderQueue()) };
+    settings: freshSettings, engines: renderEngines, help: renderHelp, catalog: renderCatalog };
   const wide = App.view === 'catalog';                                      // Katalog využije celou šířku okna (ostatní obrazovky zůstávají vystředěné)
   $('#main').classList.toggle('wide', wide); $('#appbn').classList.toggle('wide', wide);
   (views[App.view] || renderQueue)();
@@ -211,7 +211,7 @@ function renderSide() {
   const n = st ? st.queue.filter(j => j.kind === 'video' && j.status !== 'running' || j.status === 'running').length : 0;
   const subs = subList(), subN = subs.reduce((a, x) => a + x.queued + x.running, 0);
   const nav = [['queue', 'list', T('Fronta', 'Queue'), n], ['history', 'history', T('Historie', 'History')], ['subs', 'rss', T('Odběry', 'Subscriptions'), subN], ['catalog', 'film', T('Katalog', 'Catalog')], ['stats', 'chart', T('Statistiky', 'Statistics')],
-    ['ocr', 'scan', 'OCR'], ['settings', 'settings', T('Nastavení', 'Settings')], ['engines', 'cpu', T('Enginy', 'Engines')], ['help', 'help', T('Nápověda', 'Help')]];
+    ['settings', 'settings', T('Nastavení', 'Settings')], ['engines', 'cpu', T('Enginy', 'Engines')], ['help', 'help', T('Nápověda', 'Help')]];
   const subNav = subs.length ? `<div class="subnav">${subs.map(x => `<button class="nav sub ${App.view === 'sub' && +App.args[0] === x.id ? 'on' : ''}" data-go="sub/${x.id}" title="${esc(x.title || x.url)}">
     <span class="dot ${x.last_error ? 'r' : x.pending ? 'y' : x.enabled ? 'g' : ''}"></span><span class="ell">${esc(x.title || x.url)}</span>${x.queued + x.running ? `<span class="n">${x.queued + x.running}</span>` : ''}</button>`).join('')}</div>` : '';
   const setNav = `<div class="subnav setnav">${SET_GROUPS().map(x => `<button class="nav sub ${App.view === 'settings' && !(App.setQ || '').trim() && setGroup() === x.id ? 'on' : ''}" data-go="settings/${x.id}">${ic(x.icon, 14)}<span class="ell">${x.title}</span></button>`).join('')}</div>`;
@@ -275,6 +275,19 @@ function statusLine(j) {
   return `<span class="ell">${parts.join(' · ')}${parts.length ? ' · ' : ''}</span>${srcIcon(j.source)} ${srcName(j.source)}`;
 }
 
+function k2sDetails(j) {                                      // údaje o souboru z Keep2Share (velikost je vpravo)
+  if (j.method !== 'k2s') return '';
+  const bits = [];
+  if (j.k2s_type) bits.push(esc(j.k2s_type.replace(/^video\//, '').toUpperCase()));
+  if (j.duration) bits.push(fmtDur(j.duration));
+  if (j.height) bits.push(j.k2s_w ? `${j.k2s_w}×${j.height}` : `${j.height}p`);
+  const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(j.k2s_date || '');
+  if (m) bits.push(`${+m[3]}. ${+m[2]}. ${m[1]}`);
+  const av = j.k2s_avail === false ? ` <span class="badge b-err" title="${T('Keep2Share hlásí, že soubor neexistuje nebo byl odstraněn', 'Keep2Share reports the file is missing or removed')}">${T('nedostupný', 'unavailable')}</span>`
+    : j.k2s_avail === true ? ` <span class="badge b-ok" title="${T('Soubor je na Keep2Share dostupný', 'The file is available on Keep2Share')}">${T('dostupný', 'available')}</span>` : '';
+  return bits.length || av ? ` · <span class="t2">${bits.join(' · ')}</span>${av}` : '';
+}
+
 function rowHtml(j, pos, child = false) {
   const pz = j.paused ? ' pz' : '';
   const title = j.title || j.url;
@@ -286,8 +299,8 @@ function rowHtml(j, pos, child = false) {
   if (isGroup) {
     const kids = App.st.queue.filter(c => c.parent_id === j.id);
     meta = `<span class="badge b-n" style="height:18px">${j.kind === 'channel' ? T('Kanál', 'Channel') : 'Playlist'} · ${j.count ?? kids.length} ${T('videí', 'videos')}</span> ${T('zbývá', 'left')} ${kids.length} · ${srcIcon(j.source)} ${srcName(j.source)}`;
-  } else meta = statusLine(j);
-  const right = isGroup ? '' : `${j.size_est ? '~' + fmtBytes(j.size_est) : ''}${j.size_est && j.height ? ' · ' : ''}${j.height ? j.height + 'p' : ''}${j.approx ? ' ' + T('(odhad)', '(est.)') : ''}`;
+  } else meta = statusLine(j) + k2sDetails(j);
+  const right = isGroup ? '' : `${j.size_est ? (j.method === 'k2s' ? fmtMB(j.size_est) : '~' + fmtBytes(j.size_est)) : ''}${j.size_est && j.height ? ' · ' : ''}${j.height ? j.height + 'p' : ''}${j.approx ? ' ' + T('(odhad)', '(est.)') : ''}`;
   const toggle = isGroup ? `<button class="ibtn" data-a="expand" data-id="${j.id}" title="${T('Rozbalit', 'Expand')}">${ic(App.expanded.has(j.id) ? 'up' : 'down', 15)}</button>` : '';
   const selOn = App.qsel.has(j.id);
   return `<div class="qr${pz}${child ? ' child' : ''}${selOn ? ' qon' : ''}" data-row="${j.id}" ${child ? '' : `draggable="true" tabindex="0" aria-label="${esc(j.title || j.url || '')}" title="${T('Pořadí: přetáhněte, nebo Alt + šipka nahoru/dolů', 'Order: drag, or Alt + Arrow Up/Down')}"`}>
@@ -296,7 +309,7 @@ function rowHtml(j, pos, child = false) {
    <div class="fade">${thumbsOn() ? thumbHtml(j, child ? 72 : 96, child ? 40 : 54, { cls: isGroup ? 'stack' : '' }) : ''}</div>
    <div style="min-width:0"><div class="b6 ell fade" title="${esc(title)}">${esc(title)}</div><div class="mm">${meta}</div></div>
    <div class="fade hide-s">${methodBadge(j.method)}</div><div class="t2 fs12 fade hide-s">${right}</div>
-   <div class="acts">${toggle}${isGroup ? '' : ocrBtn('queue', j.id, 'ibtn', App.view === 'sub' ? 'subs' : 'queue')}${acts}<button class="ibtn" title="${T('Odstranit z fronty', 'Remove from queue')}" data-a="cancel" data-id="${j.id}">${ic('x', 15)}</button></div></div>`;
+   <div class="acts">${toggle}${isGroup || !/^https?:\/\//i.test(j.url || '') ? '' : `<button class="ibtn" title="${T('Zkopírovat URL do schránky', 'Copy URL to clipboard')}" data-a="copyurl" data-id="${j.id}">${ic('copy', 15)}</button><a class="ibtn" href="${esc(safeHref(j.url))}" target="_blank" rel="noopener noreferrer" title="${T('Otevřít zdrojovou stránku', 'Open source page')}">${ic('external', 15)}</a>`}${acts}<button class="ibtn" title="${T('Odstranit z fronty', 'Remove from queue')}" data-a="cancel" data-id="${j.id}">${ic('x', 15)}</button></div></div>`;
 }
 
 function runHtml(j) {
@@ -305,10 +318,10 @@ function runHtml(j) {
   <div class="grow"><div class="row gap8"><span class="b6 fs15 ell">${esc(j.title || j.url)}</span>${methodBadge(j.method)}</div>
   <div class="t2 fs12 row gap6" style="margin-top:4px">${esc(j.channel || '')}${j.channel ? ' · ' : ''}${j.height ? j.height + 'p · ' : ''}${T('přidáno přes', 'added via')} ${srcName(j.source)}</div>
   <div class="bar thick ${sn ? 'sn' : ''} ${p == null ? 'ind' : ''}" style="margin-top:14px"><i style="width:${p == null ? 35 : Math.max(1, p * 100)}%"></i></div>
-  <div class="row fs12 t2 wrap" style="margin-top:8px;gap:18px"><span><b style="color:var(--text);font-size:13px">${j.stage === 'post' ? T('Zpracovávám (ffmpeg: metadata, miniatura)…', 'Processing (ffmpeg: metadata, thumbnail)…') : j.stage === 'wait' ? T('Čeká na odpočet nebo další pokus (Keep2Share)…', 'Waiting for the countdown or next try (Keep2Share)…') : j.stage === 'captcha' ? T('Čeká na odpověď na captchu (Telegram)…', 'Waiting for the captcha answer (Telegram)…') : j.stage === 'move' ? T('Přesouvám do cílové složky…', 'Moving to the target folder…') : p != null ? pct(p) : j.downloaded ? T('Stahuji…', 'Downloading…') : T('Načítám informace o videu…', 'Fetching video info…')}</b></span>
+  <div class="row fs12 t2 wrap" style="margin-top:8px;gap:18px"><span><b style="color:var(--text);font-size:13px">${j.stage === 'post' ? T('Zpracovávám (ffmpeg: metadata, miniatura)…', 'Processing (ffmpeg: metadata, thumbnail)…') : j.stage === 'wait' ? T('Čeká na odpočet nebo další pokus (Keep2Share)…', 'Waiting for the countdown or next try (Keep2Share)…') : j.stage === 'captcha' ? T('Čeká na odpověď na captchu (Telegram)…', 'Waiting for the captcha answer (Telegram)…') : j.stage === 'move' ? T('Přesouvám do cílové složky…', 'Moving to the target folder…') : p != null ? pct(p) : j.downloaded ? T('Stahuji…', 'Downloading…') : T('Načítám informace o videu…', 'Fetching video info…')}</b>${j.stage === 'wait' && j.error ? ` <span class="t2" title="${esc(j.error)}">· ${esc(j.error)}</span>` : ''}</span>
    <span>${fmtBytes(j.downloaded)}${j.total ? ' ' + T('z', 'of') + ' ' + fmtBytes(j.total) : ''}</span>
    <span class="row gap4">${ic('bolt', 13)} ${fmtSpeed(j.speed)}</span><span class="row gap4">${ic('clock', 13)} ${T('zbývá', 'left')} ${j.eta != null ? fmtDur(j.eta) : '—'}</span></div></div>
-  <div class="row gap6" style="align-self:flex-start"><button class="ibtn b" title="${T('Pozastavit', 'Pause')}" data-a="pause" data-id="${j.id}">${ic('pause', 15)}</button><button class="ibtn b" title="${T('Zrušit', 'Cancel')}" data-a="cancel" data-id="${j.id}">${ic('x', 15)}</button></div></div>`;
+  <div class="row gap6" style="align-self:flex-start">${/^https?:\/\//i.test(j.url || '') ? `<button class="ibtn b" title="${T('Zkopírovat URL do schránky', 'Copy URL to clipboard')}" data-a="copyurl" data-id="${j.id}">${ic('copy', 15)}</button><a class="ibtn b" href="${esc(safeHref(j.url))}" target="_blank" rel="noopener noreferrer" title="${T('Otevřít zdrojovou stránku', 'Open source page')}">${ic('external', 15)}</a>` : ''}<button class="ibtn b" title="${T('Pozastavit', 'Pause')}" data-a="pause" data-id="${j.id}">${ic('pause', 15)}</button><button class="ibtn b" title="${T('Zrušit', 'Cancel')}" data-a="cancel" data-id="${j.id}">${ic('x', 15)}</button></div></div>`;
 }
 
 /* Překreslení bez blikání: nové HTML se „vlije“ do stávajícího DOM, takže se mění jen to, co se opravdu změnilo
@@ -531,17 +544,6 @@ function renderQueueDyn() {
   }
 }
 
-/* menu OCR: akce „Přidat do OCR“ (místa podle nastavení ocr_places); obrazovka je v ocr.js */
-const ocrPlace = p => ((App.settings && App.settings.values.ocr_places) || []).includes(p);
-function ocrBtn(kind, id, cls = 'ibtn', place = kind) {          // place: kde je tlačítko (u odběru „subs“, i když jde o úlohu fronty)
-  return ocrPlace(place) ? `<button class="${cls}" data-ocradd="${kind}:${id}" title="${T('Přidat do OCR (přečíst text v miniatuře)', 'Add to OCR (read the text in the thumbnail)')}">${ic('scan', 15)}</button>` : '';
-}
-document.addEventListener('click', e => {
-  const b = e.target.closest('[data-ocradd]'); if (!b) return;
-  e.preventDefault(); e.stopPropagation();
-  const i = b.dataset.ocradd.indexOf(':');
-  if (window.ocrAdd) window.ocrAdd([{ kind: b.dataset.ocradd.slice(0, i), ref: b.dataset.ocradd.slice(i + 1) }]);
-}, true);
 document.addEventListener('click', async e => {
   const b = e.target.closest('[data-sa],[data-a],[data-q],[data-go],[data-sov]'); if (!b || !$('#main').contains(b)) return;
   if (b.dataset.sov) return schOverride(b.dataset.sov);
@@ -549,6 +551,11 @@ document.addEventListener('click', async e => {
   if (b.dataset.go) return go(b.dataset.go);
   if (b.dataset.q) return act(() => api('/api/queue/' + b.dataset.q, { method: 'POST' }));
   const id = +b.dataset.id, a = b.dataset.a;
+  if (a === 'copyurl') {
+    const j = App.st && App.st.queue.find(x => x.id === id);
+    if (j && j.url) toast(await copyText(j.url) ? T('URL zkopírována', 'URL copied') : T('Kopírování se nepodařilo', 'Copy failed'), false);
+    return;
+  }
   if (a === 'expand') { App.expanded.has(id) ? App.expanded.delete(id) : App.expanded.add(id); return renderQueueDyn(); }
   if (a === 'cancel') {
     const j = App.st && App.st.queue.find(x => x.id === id);
@@ -1004,7 +1011,7 @@ async function loadHistory() {
     const on = H.all || H.sel.has(h.id);
     return `<div class="hr ${on ? 'sel' : ''}"><div><input type="checkbox" class="hsel" data-id="${h.id}" ${on ? 'checked' : ''}></div><div ${playable ? `data-h="play" data-id="${h.id}" style="cursor:pointer" title="${T('Přehrát', 'Play')}"` : ''}>${thumbHtml(h, 104, 58)}</div><div style="min-width:0"><div class="b6 fs14 ell" title="${esc(h.filepath || h.url)}">${esc(h.title || h.url)}</div>${sub}</div>
      <div>${gone ? `<span class="badge b-warn">${ic('trash', 11)} ${T('Soubor smazán', 'File deleted')}</span>` : badge[h.status] || ''}</div><div class="hide-s">${methodBadge(h.method)}</div><div class="b5 hide-s">${h.status === 'done' && !gone ? fmtBytes(h.filesize) : '—'}</div><div class="t2">${fmtDate(h.finished_at)}</div>
-     <div class="acts">${acts}${ocrBtn('history', h.id, 'ibtn', H.sub ? 'subs' : 'history')}<a class="ibtn" title="${esc(h.url)}" href="${esc(safeHref(h.url))}" target="_blank" rel="noopener noreferrer">${ic('link', 15)}</a><button class="ibtn" title="${T('Smazat záznam', 'Delete record')}" data-h="del" data-id="${h.id}">${ic('trash', 14)}</button></div></div>`;
+     <div class="acts">${acts}<a class="ibtn" title="${esc(h.url)}" href="${esc(safeHref(h.url))}" target="_blank" rel="noopener noreferrer">${ic('link', 15)}</a><button class="ibtn" title="${T('Smazat záznam', 'Delete record')}" data-h="del" data-id="${h.id}">${ic('trash', 14)}</button></div></div>`;
   }).join('');
   $('#hlist').innerHTML = r.items.length ? `<div class="hr h"><span><input type="checkbox" id="hall" title="${T('Vybrat vše na stránce', 'Select all on page')}"></span><span></span><span>Video</span><span>${T('Stav', 'Status')}</span><span class="hide-s">${T('Metoda', 'Method')}</span><span class="hide-s">${T('Velikost', 'Size')}</span><span>${T('Dokončeno', 'Finished')}</span><span></span></div>${rows}`
     : `<div class="empty">${ic('history', 30)}<h3>${T('Historie je prázdná', 'History is empty')}</h3><p>${T('Dokončená a neúspěšná stahování se zobrazí tady.', 'Finished and failed downloads show up here.')}</p></div>`;
@@ -1108,8 +1115,8 @@ const SECTIONS = () => [
     { k: 'k2s_enabled', type: 'toggle', label: ['Keep2Share přes oficiální API', 'Keep2Share via the official API'], hint: ['Adresy k2s.cc a keep2share.cc: čeká se na odpočet a captchu vyřeší uživatel (přes Telegram). Vypnuté = tyto adresy se zpracují jako dosud.', 'k2s.cc and keep2share.cc links: waits for the countdown; the captcha is solved by you (via Telegram). Off = these links are handled as before.'] },
     { k: 'k2s_retry_minutes', type: 'number', min: 15, max: 1440, suffix: 'min', label: ['Zkusit znovu po', 'Retry after'], hint: ['Když server chce čekat, omezuje stahování nebo je výpadek; nejméně 15 min', 'When the server asks to wait, limits downloads or is down; at least 15 min'] },
     { k: 'k2s_captcha_minutes', type: 'number', min: 5, max: 120, suffix: 'min', label: ['Čas na odpověď na captchu', 'Time to answer the captcha'], hint: ['Po uplynutí se položka odloží a zkusí znovu', 'After this time the item is postponed and retried'] },
+    { k: 'k2s_use_account', type: 'toggle', label: ['Stahovat s účtem Keep2Share', 'Download with a Keep2Share account'], hint: ['Vypnuto (výchozí): anonymně, volné stahování, server nezná váš účet. Zapnuto: použije se přihlášení níže (vyšší limity a rychlost podle účtu), ale dotazy jdou pod vaším účtem.', 'Off (default): anonymous free download, the server does not know your account. On: the login below is used (higher limits and speed depending on the account), but requests are tied to your account.'] },
     { type: 'k2s' },
-    { k: 'proxy', type: 'text', w: 220, placeholder: 'socks5://127.0.0.1:1080', label: ['Proxy', 'Proxy'] },
     { type: 'password' },
     { k: 'network_access', type: 'toggle', label: ['Přístup ze sítě', 'Network access'], hint: ['Vyžaduje heslo. Projeví se po restartu aplikace.', 'Requires a password. Applies after restart.'] },
     { k: 'port', type: 'number', min: 1024, max: 65535, w: 90, label: ['Port', 'Port'], hint: ['Projeví se po restartu', 'Applies after restart'] },
@@ -1120,8 +1127,6 @@ const SECTIONS = () => [
     { k: 'telegram_user_ids', type: 'text', w: 220, label: ['ID uživatelů ve skupině', 'User IDs in a group'], hint: ['Jen pro skupinový chat: ID uživatelů (čárkami), kteří smějí bota ovládat. Prázdné = skupina se ignoruje.', 'Group chats only: IDs (comma separated) allowed to control the bot. Empty = the group is ignored.'] },
     { k: 'telegram_after_probe', type: 'seg', opts: [['download', ['Stáhnout hned', 'Download now']], ['ask', ['Zeptat se', 'Ask']]], label: ['Po kontrole URL', 'After URL check'] },
     { k: 'telegram_notify', type: 'seg', opts: [['errors', ['Jen chyby', 'Errors only']], ['all', ['Vše', 'All']]], label: ['Oznámení', 'Notifications'] },
-    { k: 'captcha_archive', type: 'toggle', label: ['Archivovat captchy Keep2Share', 'Archive Keep2Share captchas'], hint: ['Obrázek se uloží do složky captcha dřív, než se pošle do Telegramu', 'The picture is saved to the captcha folder before it is sent to Telegram'] },
-    { k: 'captcha_archive_days', type: 'number', min: 1, max: 3650, suffix: LANG === 'cs' ? 'dní' : 'days', w: 100, label: ['Uchovat captchy', 'Keep captchas'], hint: ['Starší obrázky se automaticky smažou', 'Older pictures are deleted automatically'] },
   ] },
   { icon: 'palette', title: ['Vzhled a jazyk', 'Appearance and language'], col: 1, fields: [
     { k: 'language', type: 'seg', opts: [['cs', 'Čeština'], ['en', 'English']], label: ['Jazyk', 'Language'] },
@@ -1139,11 +1144,9 @@ const SECTIONS = () => [
     { k: 'catalog_anim', type: 'toggle', label: ['Stahovat animované náhledy', 'Download animated previews'], hint: ['Když web nabízí krátkou animaci (GIF, WebP, MP4), uloží se vedle miniatury. Zabírá víc místa než obrázek.', 'When a site offers a short animation (GIF, WebP, MP4) it is saved next to the thumbnail. Uses more space than an image.'] },
     { k: 'catalog_anim_pages', type: 'toggle', label: ['Hledat animaci i na stránce videa', 'Also look for animations on the video page'], hint: ['U videí, ke kterým yt-dlp animaci nenabídl, se jednou stáhne stránka videa a zkusí se na ní najít náhledový klip (pomalu, po jednom videu na web). Znamená jeden dotaz navíc na video.', 'For videos where yt-dlp offered no animation, the video page is fetched once and searched for a preview clip (slowly, one video per site). Costs one extra request per video.'] },
     { k: 'catalog_anim_max_mb', type: 'number', min: 1, max: 20, suffix: 'MB', label: ['Největší velikost animace', 'Largest animation size'], hint: ['Větší animace se nestáhne a zůstane statická miniatura (výchozí 5 MB).', 'A larger animation is not downloaded and the static thumbnail stays (default 5 MB).'] },
-    { k: 'catalog_ocr', type: 'toggle', label: ['Číst text v miniaturách (experimentální)', 'Read text in thumbnails (experimental)'], hint: ['Přečte text v miniaturách katalogu programem tesseract (OCR), zobrazí ho na kartě videa a podle něj jde hledat a filtrovat. Vyžaduje nainstalovaný tesseract; bez něj se nic nedělá. Přesnost je omezená (malé náhledy).', 'Reads the text in catalog thumbnails with the tesseract program (OCR), shows it on the video card and lets you search and filter by it. Requires tesseract installed; nothing happens without it. Accuracy is limited (small thumbnails).'] },
     { type: 'catdisk' },
     { k: 'catalog_gap', type: 'number', min: 1, max: 60, suffix: 's', label: ['Pauza mezi dotazy na stejný web', 'Pause between requests to the same site'], hint: ['Při zjišťování podrobností videí; nejméně 1 s, režim výkonu ji prodlužuje (Vyvážený 2×, Šetrný 4×)', 'While checking video details; at least 1 s, the performance mode lengthens it (Balanced 2×, Eco 4×)'] },
     { k: 'catalog_hour_limit', type: 'number', min: 0, max: 5000, label: ['Nejvíc dotazů na web za hodinu', 'Most requests per site per hour'], hint: ['Strop pro zjišťování podrobností a stránek, ať se zdrojový server nezahlcuje; po vyčerpání se čeká do další hodiny. 0 = bez stropu, jinak 60 až 5000.', 'Cap for checking details and pages so a source server is not flooded; after it is used up the app waits for the next hour. 0 = no cap, otherwise 60 to 5000.'] },
-    { k: 'catalog_proxy_fallback', type: 'text', w: 260, label: ['Záložní proxy pro Katalog', 'Fallback proxy for the Catalog'], hint: ['Zkusí se jednou po chybě spojení nebo serveru (ne po omezení dotazů 429, tam se čeká). Např. socks5://127.0.0.1:1080. Prázdné = nepoužívá se.', 'Tried once after a connection or server error (not after rate limiting, 429 — the app waits instead). E.g. socks5://127.0.0.1:1080. Empty = not used.'] },
   ] },
   { icon: 'cpu', title: ['Enginy', 'Engines'], col: 0, fields: [
     { k: 'engine_auto_update', type: 'toggle', label: ['Automatické aktualizace', 'Automatic updates'] },
@@ -1387,11 +1390,11 @@ const CAT_WIDTH = { S: 180, M: 280, L: 420 };
 const CAT_LIMITS = [25, 50, 100, 200, 500];
 function catPref(k, def, allowed) { try { const v = localStorage.getItem('vd_cat_' + k); return v != null && (!allowed || allowed.map(String).includes(v)) ? v : def; } catch (e) { return def; } }
 function catSetPref(k, v) { try { localStorage.setItem('vd_cat_' + k, v); } catch (e) { /* bez úložiště */ } }
-const CAT = { q: '', source: 0, res: [], state: [], anim: [], ocr: [], age: '', dur: [], done: new Set(), offset: 0, sel: new Set(), selAll: null, exclude: new Set(), data: null, ov: null, sig: '', seq: 0, qt: null,
+const CAT = { q: '', source: 0, res: [], state: [], anim: [], age: '', dur: [], done: new Set(), offset: 0, sel: new Set(), selAll: null, exclude: new Set(), data: null, ov: null, sig: '', seq: 0, qt: null,
   sort: catPref('sort', 'pos', CAT_SORTS().map(x => x[0])), dir: catPref('dir', 'asc', ['asc', 'desc']), limit: +catPref('limit', 100, CAT_LIMITS), thumb: catPref('thumb', 'M', ['S', 'M', 'L']), showThumbs: catPref('thumbs', '1', ['0', '1']) === '1' };
 function catThumbLabel() { return `${ic('film', 13)} ${T('Miniatury', 'Thumbnails')}: ${CAT.showThumbs ? T('zap', 'on') : T('vyp', 'off')}`; }
 
-function catFilter() { return { source: CAT.source || null, q: CAT.q, res: CAT.res.slice(), state: CAT.state.slice(), anim: CAT.anim.slice(), ocr: CAT.ocr.slice(), age: CAT.age, dur: CAT.dur.slice() }; }
+function catFilter() { return { source: CAT.source || null, q: CAT.q, res: CAT.res.slice(), state: CAT.state.slice(), anim: CAT.anim.slice(), age: CAT.age, dur: CAT.dur.slice() }; }
 function catQuery() {
   const p = new URLSearchParams({ sort: CAT.sort, dir: CAT.dir, limit: CAT.limit, offset: CAT.offset });
   if (CAT.source) p.set('source', CAT.source);
@@ -1399,7 +1402,6 @@ function catQuery() {
   if (CAT.res.length) p.set('res', CAT.res.join(','));
   if (CAT.state.length) p.set('state', CAT.state.join(','));
   if (CAT.anim.length) p.set('anim', CAT.anim.join(','));
-  if (CAT.ocr.length) p.set('ocr', CAT.ocr.join(','));
   if (CAT.age) p.set('age', CAT.age);
   if (CAT.dur.length) p.set('dur', CAT.dur.join(','));
   return p.toString();
@@ -1426,7 +1428,6 @@ function renderCatalog() {
       <div class="row gap6 wrap" style="margin-top:8px"><span class="t2 fs12">${T('Rozlišení', 'Resolution')}:</span><span id="catres" class="row gap4 wrap"></span>
         <span class="t2 fs12" style="margin-left:10px">${T('Stav', 'State')}:</span><span id="catstate" class="row gap4 wrap"></span>
         <span class="t2 fs12" style="margin-left:10px">${T('Animace', 'Animation')}:</span><span id="catanimf" class="row gap4 wrap"></span>
-        ${App.settings.values.catalog_ocr ? `<span class="t2 fs12" style="margin-left:10px">${T('Text v náhledu', 'Text in thumbnail')}:</span><span id="catocrf" class="row gap4 wrap"></span>` : ''}
         <span class="t2 fs12" style="margin-left:10px">${T('Zveřejněno za poslední', 'Published in the last')}:</span><span id="catagef" class="row gap4 wrap"></span></div></div>
     <div class="card catsel" id="catsel"></div><div id="catgrid" class="catgrid"></div><div id="catpager" class="row gap8 wrap" style="justify-content:center"></div></div></div><div id="cattip" class="cattip" hidden></div>`;
   const reload = fn => { fn(); CAT.offset = 0; catClearSel(); catLoad(); };
@@ -1448,7 +1449,6 @@ function renderCatalog() {
   $('#catdur').onclick = e => { const b = e.target.closest('[data-dur]'); if (b) reload(() => { const v = b.dataset.dur, i = CAT.dur.indexOf(v); i >= 0 ? CAT.dur.splice(i, 1) : CAT.dur.push(v); }); };
   $('#catagef').onclick = e => { const b = e.target.closest('[data-age]'); if (b) reload(() => { CAT.age = CAT.age === b.dataset.age ? '' : b.dataset.age; }); };
   $('#catanimf').onclick = e => { const b = e.target.closest('[data-an]'); if (b) reload(() => { const v = b.dataset.an, i = CAT.anim.indexOf(v); i >= 0 ? CAT.anim.splice(i, 1) : CAT.anim.push(v); }); };
-  if ($('#catocrf')) $('#catocrf').onclick = e => { const b = e.target.closest('[data-ocr]'); if (b) reload(() => { const v = b.dataset.ocr, i = CAT.ocr.indexOf(v); i >= 0 ? CAT.ocr.splice(i, 1) : CAT.ocr.push(v); }); };
   $('#catstate').onclick = e => { const b = e.target.closest('[data-st]'); if (b) reload(() => { const v = b.dataset.st, i = CAT.state.indexOf(v); i >= 0 ? CAT.state.splice(i, 1) : CAT.state.push(v); }); };
   $('#catadd').onclick = openCatAdd;
   $('#cataf').onclick = async () => {
@@ -1526,7 +1526,6 @@ function catPaintTools() {
   $('#catdur').innerHTML = CAT_DURS().map(([v, l]) => `<button class="chip ${CAT.dur.includes(v) ? 'on' : ''}" data-dur="${v}">${l}</button>`).join('');
   $('#catagef').innerHTML = CAT_AGES().map(([v, l]) => `<button class="chip ${CAT.age === v ? 'on' : ''}" data-age="${v}">${l}</button>`).join('');
   $('#catanimf').innerHTML = [['yes', T('s animací', 'with animation')], ['no', T('bez animace', 'without animation')]].map(([v, l]) => `<button class="chip ${CAT.anim.includes(v) ? 'on' : ''}" data-an="${v}">${l}</button>`).join('');
-  if ($('#catocrf')) $('#catocrf').innerHTML = [['yes', T('s textem', 'with text')], ['no', T('bez textu', 'without text')]].map(([v, l]) => `<button class="chip ${CAT.ocr.includes(v) ? 'on' : ''}" data-ocr="${v}">${l}</button>`).join('');
   $('#catstate').innerHTML = CAT_STATES().map(([v, l]) => `<button class="chip ${CAT.state.includes(v) ? 'on' : ''}" data-st="${v}">${l}</button>`).join('');
   const sel = $('#catsrcsel');
   const opts = `<option value="0">${T('Všechny zdroje', 'All sources')}</option>` + (ov ? ov.sources.map(s => `<option value="${s.id}" ${CAT.source === s.id ? 'selected' : ''}>${esc(s.title || s.url)}</option>`).join('') + (ov.detached || []).map(s => `<option value="${s.id}" ${CAT.source === s.id ? 'selected' : ''}>${esc(s.title)} (${T('odebraný zdroj', 'removed source')})</option>`).join('') : '');
@@ -1582,13 +1581,9 @@ function catPaintSources() {
   else if (d.waiting_for_lists) bits.push(`<span class="t2">${T('Nejdřív se dokončí seznamy všech zdrojů…', 'Finishing the lists of all sources first…')}</span>`);
   if (d.slow) bits.push(`<span class="t2" title="${T('Weby, které yt-dlp nezná: podrobnosti se zjišťují prohlížečem až po rychlé práci, po jednom videu.', 'Sites yt-dlp does not know: details are checked with the browser after the fast work, one video at a time.')}">${T('Pomalé (prohlížečem)', 'Slow (browser)')}: ${T('čeká', 'waiting')} ${d.slow}</span>`);
   if (d.pending || d.done || d.failed) bits.push(`<span class="t2">${T('Podrobnosti', 'Details')}: ${T('hotovo', 'done')} ${d.done} · ${T('čeká', 'waiting')} ${d.pending}${d.failed ? ` · ${T('chyb', 'failed')} ${d.failed}` : ''}</span>`);
-  if (App.settings.values.catalog_ocr && (d.ocr_pending || d.ocr_have || !d.ocr_available)) bits.push(d.ocr_available
-    ? `<span class="t2" title="${T('Text v miniaturách se čte programem tesseract (experimentální)', 'Text in thumbnails is read with tesseract (experimental)')}">${T('Text v náhledech', 'Text in thumbnails')}: ${T('přečteno', 'read')} ${d.ocr_have}${d.ocr_pending ? ` · ${T('čeká', 'waiting')} ${d.ocr_pending}` : ''}</span>`
-    : `<span class="badge b-warn" title="${T('Nastavení je zapnuté, ale v počítači není program tesseract. Nainstalujte ho (např. brew install tesseract tesseract-lang) a restartujte VidDown.', 'The setting is on, but the tesseract program is not installed. Install it (e.g. brew install tesseract tesseract-lang) and restart VidDown.')}">${T('Text v náhledech: chybí tesseract', 'Text in thumbnails: tesseract missing')}</span>`);
   if (App.settings.values.catalog_anim && (d.anim_pending || d.anim_have || d.anim_failed || d.anim_scan)) bits.push(`<span class="t2" title="${T('Animace, které web nabízí; stahují se po miniaturách', 'Animations the site offers; downloaded after the thumbnails')}">${T('Animace', 'Animations')}: ${T('staženo', 'downloaded')} ${d.anim_have}${d.anim_pending ? ` · ${T('čeká', 'waiting')} ${d.anim_pending}` : ''}${d.anim_scan && App.settings.values.catalog_anim_pages ? ` · ${T('hledám na stránkách videí', 'searching video pages')} ${d.anim_scan}` : ''}${d.anim_failed ? ` · ${T('nad limit nebo nedostupné', 'over the limit or unavailable')} ${d.anim_failed}` : ''}</span>`);
   if (d.thumbs_pending) bits.push(`<span class="t2">${T('Miniatury', 'Thumbnails')}: ${T('čeká', 'waiting')} ${d.thumbs_pending}</span>`);
   (d.limited || []).forEach(h => bits.push(`<span class="badge b-warn" title="${T('Dosažen hodinový strop dotazů na tento web (Nastavení › Katalog); pokračuje se v další hodině.', 'The hourly request cap for this site was reached (Settings › Catalog); work continues in the next hour.')}">${esc(h)}: ${T('strop dotazů', 'request cap')}</span>`));
-  (d.fallback_hosts || []).forEach(h => bits.push(`<span class="t2" title="${T('Poslední dotaz po chybě spojení prošel přes záložní proxy.', 'The last request after a connection error went through the fallback proxy.')}">${esc(h)}: ${T('záložní proxy', 'fallback proxy')}</span>`));
   (d.backoff || []).forEach(b => bits.push(`<span class="badge b-warn" title="${esc(b.reason)}">${esc(b.host)}: ${T('odloženo o', 'delayed by')} ${Math.max(1, Math.round(b.seconds / 60))} min</span>`));
   if (d.thumbs_failed) bits.push(`<span class="badge b-warn" title="${T('Web miniaturu neposlal (často chybí oprávnění nebo ji dočasně odmítl). Tlačítko vpravo zkusí načíst chybějící znovu.', 'The site did not send the thumbnail. The button on the right tries the missing ones again.')}">${T('Miniatury nenačteny', 'Thumbnails missing')}: ${d.thumbs_failed}</span>`);
   if (d.failed || d.thumbs_failed) bits.push(`<button class="btn sm" data-csa="retry:0" title="${T('Znovu zjistí podrobnosti a načte miniatury u videí, kterým se to nepodařilo', 'Retries details and thumbnails for videos where it failed')}">${ic('refresh', 12)} ${T('Zkusit znovu neúspěšné', 'Retry failed')}${d.failed || d.thumbs_failed ? ` (${(d.failed || 0) + (d.thumbs_failed || 0)})` : ''}</button>`);
@@ -1677,9 +1672,8 @@ function catCard(item) {
     <div class="vt"><a href="${esc(safeHref(it.url))}" target="_blank" rel="noopener" title="${esc(it.title || it.url)}">${esc(it.title || it.url)}</a></div>
     <div class="vm ell" title="${esc(it.source_title || '')}">${esc(it.source_title || '')}${it.channel && it.channel !== it.source_title ? ' · ' + esc(it.channel) : ''}</div>
     <div class="vm2"><span>${meta}</span>${it.published ? `<span class="t2" title="${T('Datum zveřejnění videa', 'Video publication date')}">${fmtPub(it.published)}</span>` : ''}${badges}</div>
-    ${App.settings.values.catalog_ocr && it.ocr ? `<details class="vocr"><summary>${T('Text z náhledu', 'Text from the thumbnail')}</summary><div>${esc(it.ocr)}</div></details>` : ''}
     <div class="vact"><a class="btn sm ib" href="${esc(safeHref(it.url))}" target="_blank" rel="noopener noreferrer" data-cact="open" title="${T('Otevřít stránku videa na webu', 'Open the video page on the site')}">${ic('external', 14)}</a>
-      <button class="btn sm ib" data-cact="copy" data-url="${esc(it.url)}" title="${T('Zkopírovat adresu stránky videa', 'Copy the video page address')}">${ic('copy', 14)}</button>${it.has_thumb ? ocrBtn('catalog', it.id, 'btn sm ib') : ''}
+      <button class="btn sm ib" data-cact="copy" data-url="${esc(it.url)}" title="${T('Zkopírovat adresu stránky videa', 'Copy the video page address')}">${ic('copy', 14)}</button>
       <button class="btn sm primary" data-cact="download" data-id="${it.id}" data-dl="${it.downloaded_before ? 1 : 0}" ${it.state === 'new' ? '' : 'disabled'}>${ic('download', 13)} ${T('Stáhnout', 'Download')}</button>
       <button class="btn sm" data-cact="remove" data-id="${it.id}" ${it.state === 'queued' ? 'disabled' : ''} title="${T('Odstranit z katalogu', 'Remove from the catalog')}">${ic('trash', 13)} ${T('Odstranit', 'Remove')}</button></div></div>`;
 }
@@ -1698,7 +1692,6 @@ function catPaintSel() {
     <button class="btn sm ghost" data-cs="none" ${n ? '' : 'disabled'}>${T('Zrušit výběr', 'Clear selection')}</button>
     <span class="t2 fs12">${T('Vybráno', 'Selected')}: <b>${n}</b> · ${T('Zobrazeno', 'Showing')} ${d.total ? CAT.offset + 1 : 0}–${CAT.offset + shown} ${T('z', 'of')} ${d.total}</span><span class="grow"></span>
     <button class="btn sm primary" data-cs="download" ${n ? '' : 'disabled'}>${ic('download', 13)} ${T('Stáhnout vybrané', 'Download selected')}</button>
-    ${ocrPlace('catalog') ? `<button class="btn sm" data-cs="ocr" ${n ? '' : 'disabled'}>${ic('scan', 13)} ${T('Přidat do OCR', 'Add to OCR')}</button>` : ''}
     <button class="btn sm" data-cs="remove" ${n ? '' : 'disabled'}>${ic('trash', 13)} ${T('Odstranit vybrané', 'Remove selected')}</button></div>`;
 }
 function catPaintPager() {
@@ -1884,11 +1877,6 @@ function catSelClick(e) {
   else if (w === 'download') {
     const n = catSelCount();
     return n ? catDownloadAsk(CAT.selAll ? { filter: CAT.selAll, exclude: [...CAT.exclude] } : { ids: [...CAT.sel] }, n) : undefined;
-  }
-  else if (w === 'ocr') {
-    if (CAT.selAll) return toast(T('Do OCR lze přidat jen ručně vybraná videa (ne „všechna vyhovující“)', 'Only hand-picked videos can be added to OCR (not "all matching")'), true);
-    const ids = [...CAT.sel].filter(id => { const it = d.items.find(x => x.id === id); return !it || it.has_thumb; });
-    return ids.length ? window.ocrAdd && window.ocrAdd(ids.map(id => ({ kind: 'catalog', ref: String(id) }))) : toast(T('Vybraná videa nemají miniaturu', 'The selected videos have no thumbnail'), true);
   }
   else if (w === 'remove') {
     const n = catSelCount();

@@ -182,6 +182,30 @@ def _sniff_result(sn: dict, url: str) -> dict:
             "live": False, "drm": sn["drm"]}
 
 
+def _k2s_flags(fi: dict) -> dict:
+    """Údaje o souboru pro `info` položky (jen to, co API řeklo)."""
+    return {k: fi[v] for k, v in (("k2s_avail", "available"), ("k2s_free", "free"), ("k2s_type", "type"),
+                                  ("k2s_date", "date"), ("k2s_w", "width")) if fi.get(v) is not None}
+
+
+def _k2s_file_info(fid: str | None) -> dict:
+    """Synchronní dotaz na getFilesInfo (volá se v podprocesu)."""
+    if not fid:
+        raise ResolveError("neplatná adresa Keep2Share", "other")
+    c = k2s.Client()
+    try:
+        fi = c.file_info(fid)
+        for key, call in (("date", c.file_date), ("thumb", c.thumbnail_url)):     # doplňky: jejich chyba nesmí zahodit hlavní údaje
+            try:
+                fi[key] = call(fid)
+            except Exception as e:  # noqa: BLE001
+                log.info("Keep2Share %s: %s", key, e)
+                fi[key] = None
+        return fi
+    finally:
+        c.close()
+
+
 async def probe_url(url: str, ctx: Ctx) -> dict:
     """Projde metody podle nastaveného pořadí. Na další metodu přejde jen když video nebylo nalezeno."""
     if k2s.file_id_of(url) and ctx.settings.get("k2s_enabled", True):
@@ -189,7 +213,16 @@ async def probe_url(url: str, ctx: Ctx) -> dict:
         from pathlib import PurePosixPath
         from urllib.parse import unquote, urlparse
         name = PurePosixPath(unquote(urlparse(url).path)).name or None
-        return {"type": "video", "title": name, "info": {}, "method": "k2s"}
+        size, info, fi = None, {}, {}
+        try:                                                  # velikost z API (jen informativně: chyba nesmí položku zastavit)
+            fi = await asyncio.to_thread(_k2s_file_info, k2s.file_id_of(url))
+            size = fi["size"]
+            name = fi["name"] or name
+            info = _k2s_flags(fi)
+        except Exception as e:  # noqa: BLE001
+            log.info("Keep2Share: velikost souboru nezjištěna: %s", e)
+        return {"type": "video", "title": name, "info": info, "method": "k2s", "size_est": size,
+                "duration": fi.get("duration"), "height": fi.get("height"), "thumb_url": fi.get("thumb")}
     if pages.is_story_url(url):
         # Facebook Story: video leží za odkazem (sdílený reel) – najdeme ho a zkontrolujeme jako běžné video
         try:

@@ -240,8 +240,6 @@ class Renderer:
         s = self.ctx.settings
         self._pw = await async_playwright().start()
         kw = {"headless": True}
-        if s.get("proxy"):
-            kw["proxy"] = {"server": s["proxy"]}
         try:
             self._browser = await self._pw.chromium.launch(**kw)
         except BaseException as e:                                  # i zrušení (CancelledError): ovladač Playwright se zastaví
@@ -368,13 +366,13 @@ MAX_PLAYLISTS = 12
 MAX_PLAYLIST_URIS = 20000
 
 
-async def hls_hosts_ok(url: str, referer: str, depth: int = 0, headers: dict | None = None, proxy: str | None = None) -> bool:
+async def hls_hosts_ok(url: str, referer: str, depth: int = 0, headers: dict | None = None) -> bool:
     """Ffmpeg sám stahuje segmenty a varianty z playlistu, takže se každá adresa v něm ověří předem (jen hostitelé jiní než
     hostitel playlistu; ten se ověřil u kandidáta). Vnořené playlisty se procházejí do malé hloubky."""
     if depth > 2:
         return False
     try:
-        res = await asyncio.to_thread(netsafe.fetch_limited, url, {"Referer": referer, "User-Agent": UA, **(headers or {})}, 5 * 1024 * 1024, proxy, 30.0)
+        res = await asyncio.to_thread(netsafe.fetch_limited, url, {"Referer": referer, "User-Agent": UA, **(headers or {})}, 5 * 1024 * 1024, 30.0)
     except Exception:  # noqa: BLE001 - síťová chyba jen vyřadí tohoto kandidáta, ne celé stahování
         return False
     if res is None or res[0] >= 400:
@@ -409,7 +407,7 @@ async def hls_hosts_ok(url: str, referer: str, depth: int = 0, headers: dict | N
     if len(subs) > MAX_PLAYLISTS:
         return False
     for sp in subs:
-        if not await hls_hosts_ok(sp, referer, depth + 1, headers, proxy):
+        if not await hls_hosts_ok(sp, referer, depth + 1, headers):
             return False
     return True
 
@@ -445,8 +443,6 @@ async def _sniff(url: str, ctx: Ctx) -> dict:
 
     async with async_playwright() as p:
         kw = {"headless": True}
-        if s.get("proxy"):
-            kw["proxy"] = {"server": s["proxy"]}
         try:
             browser = await p.chromium.launch(**kw)
         except Exception as e:  # noqa: BLE001
@@ -669,7 +665,7 @@ async def download(sn: dict, ctx: Ctx, staging: Path, name: str, on_progress, ho
         for u in playlists:
             ck_u = _cookie_header(sn.get("cookies"), u)          # CDN může vyžadovat stejné cookies jako prohlížeč
             hdrs = {"Cookie": ck_u} if ck_u else None
-            if (urlparse(u).hostname or "").lower() != ref_host and not await hls_hosts_ok(u, sn["referer"], 0, hdrs, ctx.settings.get("proxy") or None):
+            if (urlparse(u).hostname or "").lower() != ref_host and not await hls_hosts_ok(u, sn["referer"], 0, hdrs):
                 unsafe = True
                 break
         if unsafe:

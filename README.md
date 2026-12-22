@@ -18,7 +18,7 @@ i **příkazy v terminálu**.
 - **Katalog:** projděte si videa z kanálů jako mřížku náhledů a stáhněte jen ta, která chcete.
 - **Telegram:** pošlete botovi odkaz, odpoví počtem nalezených videí a rozlišením prvního. Pak hlásí jen chyby videí, která jste zadali přes Telegram, a důležitá systémová oznámení.
 - **Enginy** (yt-dlp, Deno, ffmpeg) se aktualizují s testem. Když nová verze nefunguje, zůstane předchozí. **Aplikace** se umí aktualizovat sama z GitHubu.
-- Nastavení: souběžná stahování, limit rychlosti, časový rozvrh, šablona názvů, cookies (vždy, nebo jen když je web vyžaduje), proxy, heslo, čeština i angličtina, světlý i tmavý režim.
+- Nastavení: souběžná stahování, limit rychlosti, časový rozvrh, šablona názvů, cookies (vždy, nebo jen když je web vyžaduje), heslo, čeština i angličtina, světlý i tmavý režim.
 
 > Používejte jen pro obsah, ke kterému máte práva. DRM (Netflix, Disney+ apod.) se neobchází.
 
@@ -273,7 +273,7 @@ Menu **Katalog** slouží k třídění videí před stahováním: přidáte zdr
   **Načíst znovu vše** (nabídne znovu i odmítnutá a stažená) a **Odebrat** (smaže i paměť o jeho videích).
 - **Procházení:** hledání v názvu videa, kanálu i zdroje (bez ohledu na diakritiku, tlačítko × a klávesa Esc), filtr podle zdroje,
   rozlišení (2160p až ≤360p, neznámé), délky (do 20 s, 1, 2, 5, 10, 30 min, 1 h, nad 1 h, neznámá; navazující intervaly) a stavu (nové, ve frontě, staženo dříve, dříve odmítnuté, nedostupné); řazení podle pořadí
-  ve zdroji, zdroje, rozlišení, velikosti, délky, **data zveřejnění** (od nejnovějšího nebo od nejstaršího, i uvnitř zvoleného zdroje; datum se zjišťuje spolu s podrobnostmi, u starších videí ho doplní tlačítko Doplnit data) nebo data přidání; filtr „zveřejněno za poslední týden / měsíc / rok“; ohleduplnost k zdrojovým serverům: pauza mezi dotazy na stejný web (nejméně 1 s), hodinový strop dotazů na web a volitelná záložní proxy, která se zkusí jen po chybě spojení nebo serveru (ne po omezení dotazů); mezi stahováním videí ze stejného webu je vždy pauza (u YouTube výchozích 30 až 60 s) a když web omezí dotazy, stahování z něj se pozastaví na 15, 30 a nakonec 60 minut místo opakovaných neúspěšných pokusů; když ve zdroji nezbude žádné video (odstraněním nebo stažením), aplikace se zeptá, jestli zdroj odebrat, nebo ponechat pro budoucí videa; zdroj, který je seznamem playlistů (např. záložka „Playlisty“ kanálu YouTube), nabídne playlisty k výběru a vybrané přidá jako samostatné zdroje (ve frontě se z nich stáhnou videa do podsložek podle názvu playlistu); 25 až 500 videí na stránku; velikost miniatur S, M, L (pamatuje
+  ve zdroji, zdroje, rozlišení, velikosti, délky, **data zveřejnění** (od nejnovějšího nebo od nejstaršího, i uvnitř zvoleného zdroje; datum se zjišťuje spolu s podrobnostmi, u starších videí ho doplní tlačítko Doplnit data) nebo data přidání; filtr „zveřejněno za poslední týden / měsíc / rok“; ohleduplnost k zdrojovým serverům: pauza mezi dotazy na stejný web (nejméně 1 s), hodinový strop dotazů na web; mezi stahováním videí ze stejného webu je vždy pauza (u YouTube výchozích 30 až 60 s) a když web omezí dotazy, stahování z něj se pozastaví na 15, 30 a nakonec 60 minut místo opakovaných neúspěšných pokusů; když ve zdroji nezbude žádné video (odstraněním nebo stažením), aplikace se zeptá, jestli zdroj odebrat, nebo ponechat pro budoucí videa; zdroj, který je seznamem playlistů (např. záložka „Playlisty“ kanálu YouTube), nabídne playlisty k výběru a vybrané přidá jako samostatné zdroje (ve frontě se z nich stáhnou videa do podsložek podle názvu playlistu); 25 až 500 videí na stránku; velikost miniatur S, M, L (pamatuje
   se v prohlížeči).
 - **Výběr:** zaškrtnutím karet, **Vybrat zobrazené** (stránka) nebo **Vybrat všech vyhovujících** (i na dalších stránkách; jednotlivé
   karty jde z výběru vyřadit). **Odstranit** (u karty i hromadně) video z katalogu skryje; zdroj si ho pamatuje a nabídne ho znovu až
@@ -495,7 +495,7 @@ Runs in **Docker** (Synology NAS, Windows, Mac, Linux; Intel/AMD and ARM process
 - **Catalog:** browse the videos of channels as a grid of thumbnails and download only the ones you want.
 - **Telegram:** send the bot a link; it replies with the number of videos found and the resolution, then only reports errors.
 - **Engines** (yt-dlp, Deno, ffmpeg) update with a test and roll back on failure. The **app** can update itself from GitHub.
-- Settings: parallel downloads, speed limit, schedule, file name template, cookies (always, or only when a site asks for them), proxy, password, Czech and English, light and dark mode.
+- Settings: parallel downloads, speed limit, schedule, file name template, cookies (always, or only when a site asks for them), password, Czech and English, light and dark mode.
 
 > Only use it for content you have the rights to. DRM (Netflix, Disney+ etc.) is not circumvented.
 

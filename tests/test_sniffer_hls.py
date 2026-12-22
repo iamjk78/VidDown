@@ -5,7 +5,7 @@ from viddown.resolvers import sniffer
 
 
 def _playlist(monkeypatch, body: str, public=lambda host: True):
-    def fetch(url, headers, max_bytes, proxy=None, total_timeout=60.0):
+    def fetch(url, headers, max_bytes, total_timeout=60.0):
         return 200, {}, body.encode()
     monkeypatch.setattr(sniffer.netsafe, "fetch_limited", fetch)
     monkeypatch.setattr(sniffer.netsafe, "host_ok", lambda url: public(url.split("/")[2].split(":")[0]))

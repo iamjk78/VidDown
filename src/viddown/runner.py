@@ -17,11 +17,11 @@ import threading
 import time
 from pathlib import Path
 
-from . import captcha_archive, cpu, ocrjobs, schedule, subscriptions, thumbs
+from . import cpu, schedule, subscriptions, thumbs
 from .config import Settings
 from .db import ACTIVE, DB
 from .i18n import t
-from .probe import probe_url, trim_info
+from .probe import _k2s_file_info, _k2s_flags, probe_url, trim_info
 from .resolvers import Cancelled, Ctx, ProcHolder, ResolveError
 from .resolvers import k2s, pages, sniffer, ytdlp
 from .resolvers.ytdlp import COOKIES_STALE
@@ -30,8 +30,6 @@ from .util import (classify_error, fallback_allowed, free_space, host_key, in_sc
                    retry_allowed, sanitize_filename, unique_target)
 
 _PLACE_LOCK = threading.Lock()
-AUTO_ANSWER_MAX = 5                    # na jeden soubor nejvíc tolik automatických pokusů; pak se čeká na ruční zadání
-AUTO_ANSWER_SECONDS = 20.0            # captcha bez odpovědi: po této době se pošle text z prvního řádku text.csv
 TARGET_TIMEOUT = 10.0                  # nejdéle tak dlouho čeká kontrola cílové složky
 TARGET_FAILS_BEFORE_PAUSE = 3          # frontu pozastaví až tolik neúspěšných kontrol v řadě (jedna pomalá odpověď NASu ji nezastaví)
 PENDING = ytdlp.PENDING  # hotové stažení čekající na přesun do cílové složky
@@ -94,20 +92,12 @@ class Runner:
         self._disk_warned = False
         self._target_checked = -1e9
         self.captcha_sender = None                          # async (jid, obrázek) -> None; posílá captchu uživateli (Telegram)
+        self.k2s_notes: dict[int, tuple[str, float]] = {}     # jid -> (poslaný důvod čekání, kdy): ať se v Telegramu neopakuje
         self.k2s_waiters: dict[int, asyncio.Future] = {}    # jid -> čekání na odpověď na captchu
-        self.k2s_auto_tries: dict[int, int] = {}            # jid -> kolikrát se poslal automatický text z text.csv
         self.k2s_pending: dict[int, dict] = {}              # jid -> nevyřešená captcha {ch, img, fut, sent}: posílá se jen jednou
         self.secrets = None                                 # Secrets (přihlášení Keep2Share); bez nich běží anonymně
 
     # ------------------------------------------------------------ pomocné
-    def _ffmpeg_path(self) -> str | None:
-        """Cesta k ffmpeg ze správce enginů (pro převod captch na JPEG); None = hledat v PATH."""
-        try:
-            p = self.engines.get("ffmpeg").bin_path()
-            return str(p) if p else None
-        except Exception:  # noqa: BLE001 - archiv nesmí shodit captchu
-            return None
-
     def ctx(self) -> Ctx:
         return Ctx(self.settings.all(), self.engines, self.data)
 
@@ -290,6 +280,12 @@ class Runner:
             job = [j for j in job if not self.host_paused_until(j["url"])][:1]       # pozastavený web náhledy nezatěžují
             if job:
                 self._prev_task = asyncio.create_task(self._preview(job[0]))
+            else:                                       # Keep2Share položky bez velikosti (zařazené před jejím zjišťováním)
+                k2 = self.db.query(
+                    "select * from jobs where kind='video' and status='queued' and method='k2s' "
+                    "and coalesce(info,'') not like '%\"k2s_date\"%' and coalesce(info,'') not like '%\"size_tried\"%' order by pos limit 1")
+                if k2:
+                    self._prev_task = asyncio.create_task(self._k2s_size(k2[0]))
 
         if qpaused or not window:
             return
@@ -527,6 +523,37 @@ class Runner:
             self.db.update(jid, url=res["resolved_url"])
             cur = self.db.get(jid)
         self.apply_probe(cur, res)
+
+    async def _k2s_size(self, job: dict) -> None:
+        """Doplní čekající položce Keep2Share velikost z API. Neúspěch se označí, ať se nezkouší pořád dokola."""
+        jid = job["id"]
+        try:
+            info = await asyncio.to_thread(_k2s_file_info, k2s.file_id_of(job["url"]))
+            cur = self.db.get(jid)
+            if cur and cur["status"] == "queued":
+                old = json.loads(cur["info"]) if cur["info"] else {}
+                old.update(_k2s_flags(info))
+                if not old.get("k2s_date"):
+                    old["size_tried"] = True                       # nic nového se nezjistilo (nebo chybí datum): příště znovu ne
+                fields = {"info": old}
+                if info["size"]:
+                    fields["size_est"] = info["size"]
+                if info.get("duration") and not cur["duration"]:
+                    fields["duration"] = info["duration"]
+                if info.get("height") and not cur["height"]:
+                    fields["height"] = info["height"]
+                if info.get("thumb") and not cur["thumb_url"]:
+                    fields["thumb_url"] = info["thumb"]
+                self.db.update(jid, **fields)
+        except Exception as e:  # noqa: BLE001
+            log.debug("velikost Keep2Share %s: %s", jid, e)
+            cur = self.db.get(jid)
+            if cur and cur["status"] == "queued":
+                old = json.loads(cur["info"]) if cur["info"] else {}
+                old["size_tried"] = True
+                self.db.update(jid, info=old)
+        finally:
+            self._prev_next = time.monotonic() + random.uniform(2.0, 4.0)
 
     async def _preview(self, job: dict) -> None:
         """Doplní čekající položce název, náhled, délku a odhad velikosti (a uloží plné info, takže ho stažení nemusí
@@ -819,15 +846,22 @@ class Runner:
         minutes = max(self.K2S_MIN_RETRY_MIN, min(1440, float(s.get("k2s_retry_minutes", 60) or 60)))
         return minutes * 60
 
-    async def _k2s_sleep(self, job: dict, holder: ProcHolder, seconds: float, stage: str) -> None:
-        """Čeká (zobrazí zbývající čas v `eta`); pauza nebo zrušení se pozná nejdéle za 10 s."""
+    async def _k2s_sleep(self, job: dict, holder: ProcHolder, seconds: float, stage: str, why: str | None = None) -> None:
+        """Čeká (zobrazí zbývající čas v `eta` a důvod `why` v `error`, ten ukazuje karta); pauza nebo zrušení se pozná nejdéle za 10 s."""
         end = time.monotonic() + seconds
+        log.info("úloha %s: čekání %s s (%s)", job["id"], round(seconds), why or stage)
+        if why:                                                           # do Telegramu jednou na každé nové čekání (ne při opakování téhož do 10 min)
+            last = self.k2s_notes.get(job["id"])
+            if not last or last[0] != why or time.monotonic() - last[1] > 600:
+                self.k2s_notes[job["id"]] = (why, time.monotonic())
+                self.emit("on_notice", "k2s_wait", job=job, text=why, seconds=round(seconds))
         while True:
             holder.check()
             left = end - time.monotonic()
             if left <= 0:
+                self.db.update(job["id"], error=None)
                 return
-            self.db.update(job["id"], stage=stage, eta=round(left))
+            self.db.update(job["id"], stage=stage, eta=round(left), error=why)
             await asyncio.sleep(min(10.0, left))
 
     async def _k2s_ask_captcha(self, job: dict, client, holder: ProcHolder, s: dict):
@@ -845,8 +879,7 @@ class Runner:
             except k2s.K2SError as e:
                 log.info("úloha %s: captchu nejde získat (%s)", jid, e.kind)
                 return None, None
-            rid = await asyncio.to_thread(captcha_archive.save, self.db, self.settings, self.data, jid, img, self._ffmpeg_path())
-            pend = {"ch": ch, "img": img, "fut": asyncio.get_running_loop().create_future(), "sent": False, "arch": rid}
+            pend = {"ch": ch, "img": img, "fut": asyncio.get_running_loop().create_future(), "sent": False}
             self.k2s_pending[jid] = pend
             self.k2s_waiters[jid] = pend["fut"]
         if not pend["sent"]:                                                  # odeslání selhalo: zkusí se znovu jen tato captcha
@@ -854,30 +887,15 @@ class Runner:
             try:
                 await self.captcha_sender(jid, pend["img"])
                 pend["sent"] = True
-                captcha_archive.mark_sent(self.db, pend.get("arch"))
             except Exception as e:  # noqa: BLE001 – Telegram není připojen nebo odeslání selhalo: počká se
                 log.warning("úloha %s: captchu nejde poslat do Telegramu: %s", jid, e)
                 return None, None
         fut = pend["fut"]
         if not fut.done():
             self.db.update(jid, stage="captcha", eta=None)
-            pend.setdefault("deadline", time.monotonic() + AUTO_ANSWER_SECONDS)   # od odeslání captchy: po této době se použije text z text.csv
-            pend.setdefault("sent_at", time.time())
             limit = time.monotonic() + float(s.get("k2s_captcha_minutes", 30) or 30) * 60
             while not fut.done():
                 holder.check()
-                if (not pend.get("auto") and time.monotonic() >= pend["deadline"]
-                        and self.k2s_auto_tries.get(jid, 0) < AUTO_ANSWER_MAX):
-                    # text musí vzniknout až po odeslání této captchy (jinak by šlo o přečtení jiné captchy);
-                    # dokud žádný takový není, zkouší se to znovu při každém kole smyčky
-                    text = await asyncio.to_thread(ocrjobs.first_text, self.data, pend["sent_at"])
-                    if text:
-                        pend["auto"] = True                                   # jen jednou na tuto captchu
-                        self.k2s_auto_tries[jid] = self.k2s_auto_tries.get(jid, 0) + 1
-                        log.info("úloha %s: captcha bez odpovědi, posílá se text z text.csv (pokus %s z %s)",
-                                 jid, self.k2s_auto_tries[jid], AUTO_ANSWER_MAX)
-                        fut.set_result(text)
-                        continue
                 left = limit - time.monotonic()
                 if left <= 0:
                     return None, None                                         # odpověď se čeká dál, ale captcha se znovu neposílá
@@ -917,7 +935,7 @@ class Runner:
         retry = self._k2s_retry_s(s)
         client = k2s.Client()
         try:
-            login = self.secrets.k2s_login() if self.secrets is not None else None
+            login = self.secrets.k2s_login() if self.secrets is not None and s.get("k2s_use_account", False) else None
             token = (self.secrets.k2s_token() or None) if login else None
             relogged = False
             ch = answer = None
@@ -932,6 +950,8 @@ class Runner:
                     break
                 except k2s.K2SError as e:
                     ch = answer = None
+                    log.info("úloha %s: Keep2Share vrátil chybu: kód %s, druh %s, čekání ze serveru %s s: %s",
+                             job["id"], e.code, e.kind, e.wait_seconds, e)
                     if token and e.kind == "other" and not relogged:          # token mohl vypršet: jednou se přihlásit znovu
                         relogged, token = True, None
                         self.secrets.set_k2s_token("")
@@ -939,24 +959,29 @@ class Runner:
                     if e.kind == "captcha":
                         ch, answer = await self._k2s_ask_captcha(job, client, holder, s)
                         if answer is None:
-                            await self._k2s_sleep(job, holder, retry, "wait")
+                            await self._k2s_sleep(job, holder, retry, "wait",
+                                                  "Captchu se nepodařilo získat nebo odeslat, nebo vypršel čas na odpověď")
                         continue
                     if e.kind == "wait" and e.wait_seconds:                 # server řekl, jak dlouho čekat (time_wait)
-                        await self._k2s_sleep(job, holder, min(3600.0, max(5.0, float(e.wait_seconds)) + 5.0), "wait")
+                        sec = min(3600.0, max(5.0, float(e.wait_seconds)) + 5.0)
+                        await self._k2s_sleep(job, holder, sec, "wait", f"Odpočet z Keep2Share: {round(float(e.wait_seconds))} s (kód {e.code})")
                         continue
                     if e.kind in ("wait", "network", "rate"):
-                        await self._k2s_sleep(job, holder, retry, "wait")
+                        why = {"wait": "Keep2Share chce čekat, ale neřekl jak dlouho", "network": "Keep2Share je nedostupný",
+                               "rate": "Keep2Share omezil počet dotazů"}[e.kind]
+                        await self._k2s_sleep(job, holder, retry, "wait", f"{why} (kód {e.code})")
                         continue
                     if e.kind == "limit_daily":                                # denní limit: čeká se do půlnoci
                         now = datetime.now()
                         midnight = datetime(now.year, now.month, now.day) + timedelta(days=1)
-                        await self._k2s_sleep(job, holder, max(60.0, (midnight - now).total_seconds()), "wait")
+                        await self._k2s_sleep(job, holder, max(60.0, (midnight - now).total_seconds()), "wait",
+                                              f"Denní limit Keep2Share (kód {e.code}), čeká se do půlnoci")
                         continue
                     raise
         finally:
             self.k2s_pending.pop(job["id"], None)
             self.k2s_waiters.pop(job["id"], None)
-            self.k2s_auto_tries.pop(job["id"], None)
+            self.k2s_notes.pop(job["id"], None)
             client.close()
         name = self._name(job, info)
         url_ext = PurePosixPath(unquote(urlparse(link).path)).suffix
