@@ -4,6 +4,11 @@ services:
     image: viddown:latest
     container_name: viddown
     restart: unless-stopped
+    stop_grace_period: 60s     # při vypnutí počkat, až se rozpracovaná stahování vrátí do fronty (výchozích 10 s nestačí)
+    security_opt:
+      - no-new-privileges:true   # procesy v kontejneru nezískají další práva (setuid); přepnutí na PUID/PGID přes setpriv práva jen odebírá
+    # Volitelné zpřísnění pro pokročilé (neověřeno, může rozbít start – entrypoint potřebuje chown a změnu uživatele):
+    #   cap_drop: [ALL] + cap_add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE], případně read_only: true s tmpfs pro /tmp.
     ports:
       # GUI jen z tohoto počítače. Pro přístup ze sítě odstraňte "127.0.0.1:" a nastavte VIDDOWN_PASSWORD.
       - "127.0.0.1:8765:8765"

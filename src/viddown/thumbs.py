@@ -60,12 +60,41 @@ def fetch(url: str, dest: Path, timeout=20, referer: str | None = None) -> bool:
         return False
 
 
+def image_demuxer(path: Path) -> str | None:
+    """Podle magických bajtů: demuxer ffmpeg pro tento obrázek (JPEG/PNG/WebP/GIF/BMP/AVIF), nebo None, když to obrázek není."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(16)
+    except OSError:
+        return None
+    if head[:3] == b"\xff\xd8\xff":
+        return "jpeg_pipe"
+    if head[:8] == b"\x89PNG\r\n\x1a\n":
+        return "png_pipe"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "webp_pipe"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "gif"
+    if head[:2] == b"BM":
+        return "bmp_pipe"
+    if head[4:8] == b"ftyp" and head[8:12] in (b"avif", b"avis"):
+        return "mov"
+    return None
+
+
 def to_jpg(ffmpeg: str | None, src: Path, dest: Path) -> bool:
-    """Převede obrázek (WebP, PNG…) na JPG v plném rozlišení."""
+    """Převede obrázek (WebP, PNG…) na JPG v plném rozlišení. Data pocházejí od cizích webů: ffmpeg dostane jen soubor, který je
+    podle magických bajtů obrázek, s pevně daným demuxerem (ne autodetekce – playlist HLS nebo `concat` by mohl číst další
+    soubory nebo síť) a jen s protokolem `file`."""
     if not ffmpeg:
         return False
+    fmt = image_demuxer(src)
+    if not fmt:
+        log.debug("miniatura %s: není to známý obrázek, převod přeskočen", src)
+        return False
     flags = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
-    r = subprocess.run([ffmpeg, "-y", "-v", "error", "-i", str(src), "-frames:v", "1", "-q:v", "2", str(dest)],
+    r = subprocess.run([ffmpeg, "-y", "-v", "error", "-protocol_whitelist", "file", "-f", fmt, "-i", "file:" + str(src),
+                        "-frames:v", "1", "-q:v", "2", str(dest)],
                        capture_output=True, timeout=60, creationflags=flags)
     return r.returncode == 0 and dest.exists()
 

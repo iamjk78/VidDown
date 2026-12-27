@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime, timezone
 import os
 import re
 import shutil
@@ -81,6 +82,27 @@ TOKENS = {
 }
 
 
+def _info_date(info: dict) -> str:
+    """Datum vydání videa (RRRR-MM-DD, ne datum stažení): `upload_date`, jinak `release_date`, čas `timestamp` (UTC), u Keep2Share
+    datum nahrání souboru. Když ho nemáme, prázdný řetězec."""
+    for key in ("upload_date", "release_date"):
+        d = str(info.get(key) or "").strip()
+        if re.fullmatch(r"\d{8}", d):                              # yt-dlp: RRRRMMDD
+            return f"{d[:4]}-{d[4:6]}-{d[6:8]}"
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", d):                  # odběry (queue_entries) ukládají RRRR-MM-DD
+            return d
+    ts = info.get("timestamp")
+    if isinstance(ts, (int, float)) and not isinstance(ts, bool) and ts > 0:
+        try:
+            return datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+        except (OverflowError, OSError, ValueError):
+            pass
+    k2s = str(info.get("k2s_date") or "")[:10]
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", k2s):
+        return k2s
+    return ""
+
+
 def render_template(template: str, info: dict) -> str:
     """Šablona názvu, např. "{kanál}_{název}". Prázdné tokeny se vypustí včetně oddělovače."""
     def val(key: str) -> str:
@@ -92,8 +114,7 @@ def render_template(template: str, info: dict) -> str:
         if k == "playlist":
             return str(info.get("playlist_title") or "")
         if k == "date":
-            d = str(info.get("upload_date") or "")
-            return f"{d[:4]}-{d[4:6]}-{d[6:8]}" if len(d) == 8 else d
+            return _info_date(info)
         if k == "resolution":
             h = info.get("height")
             return f"{h}p" if h else ""

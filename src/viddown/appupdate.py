@@ -9,6 +9,7 @@ Stav je v `<data>/app/state.json`:
   previous     verze, na kterou se vrátíme (None = zabudovaná)
   skipped      {verze: {reason, at}} – vadné verze, které se už nezkouší
   probation    {version, attempts, since, db_backup, schema_before} nebo None
+  db_backups   {verze: cesta k záloze databáze před přepnutím} – trvá i po skončení zkušební doby (ruční návrat)
   events       posledních 30 událostí pro GUI a Telegram
   check        výsledek poslední kontroly nových vydání {at, status, version, error}
 """
@@ -249,6 +250,9 @@ class AppStore:
         st["previous"], st["current"] = st["current"], ver
         st["skipped"].pop(ver, None)
         st["probation"] = {"version": ver, "attempts": 0, "since": time.time(), "db_backup": bak, "schema_before": schema}
+        # Cesta k záloze musí přežít konec zkušební doby (mark_healthy nuluje `probation`), jinak ruční
+        # `rollback --restore-db` po zkušební době nemá z čeho obnovit. Starší zálohy `_backup_db` maže.
+        st["db_backups"] = {ver: bak} if bak else {}
         self._event(st, "switched", ver, f"přepnuto z {st['previous'] or baseline_version() + ' (obraz)'}")
         self.save(st)
         self.prune()
@@ -258,6 +262,18 @@ class AppStore:
             return baseline_schema()
         s = self.manifest(ver).get("schema_version")
         return int(s) if isinstance(s, int) else None
+
+    def _db_backup_of(self, st: dict, ver: str) -> str | None:
+        """Záloha databáze pořízená před přepnutím na `ver`: ze zkušební doby, z trvalého záznamu,
+        nebo (starší stav bez záznamu) podle názvu souboru `app/db-before-<verze>.sqlite`."""
+        pr = st.get("probation") or {}
+        cands = [pr.get("db_backup") if pr.get("version") == ver else None,
+                 (st.get("db_backups") or {}).get(ver),
+                 str(self.root / f"db-before-{ver}.sqlite")]
+        for c in cands:
+            if c and Path(c).exists():
+                return c
+        return None
 
     def _restore_db(self, ver: str, backup: str) -> None:
         failed = self.data / f"viddown.db.failed-{ver}"
@@ -278,11 +294,10 @@ class AppStore:
         if not cur:
             raise UpdateError("žádná aktualizovaná verze není aktivní")
         prev = st["previous"]
-        pr = st["probation"] if st.get("probation") and st["probation"].get("version") == cur else None
         target, have = self._schema_of(prev), _user_version(self.db_path)
         restored = False
         if target is not None and have is not None and have > target:
-            backup = (pr or {}).get("db_backup")
+            backup = self._db_backup_of(st, cur)
             if not (auto or restore_db):
                 raise UpdateError(f"databáze má schéma {have}, verze {prev or baseline_version()} umí nejvýše {target}. "
                                   "Návrat vyžaduje obnovu zálohy databáze a ztrátu dat od přepnutí (--restore-db).")
@@ -292,6 +307,7 @@ class AppStore:
             restored = True
         st["skipped"][cur] = {"reason": reason, "at": time.time()}
         st["current"], st["previous"], st["probation"] = prev, None, None
+        (st.get("db_backups") or {}).pop(cur, None)
         self._event(st, "rolled_back", cur, f"{reason}; zpět na {prev or baseline_version() + ' (obraz)'}"
                     + ("; databáze obnovena ze zálohy" if restored else ""))
         self.save(st)

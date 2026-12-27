@@ -31,6 +31,23 @@ def save_pending(staging: Path, file: Path, thumb: Path | None, log_text: str, m
 
 log = logging.getLogger("viddown.ytdlp")
 
+
+def staged_path(fp: str, staging: Path) -> str | None:
+    """Cesta z řádku `VDFILE` (výstup yt-dlp je sloučený s výpisy, které může ovlivnit cizí web) se přijme, jen když po
+    `resolve()` leží uvnitř staging složky této úlohy; jinak se ignoruje (runner by soubor přesunul nebo smazal)."""
+    if not fp:
+        return None
+    try:
+        p = Path(fp)
+        if not p.is_absolute():
+            p = staging / p
+        if p.resolve().is_relative_to(staging.resolve()):
+            return fp
+    except (OSError, ValueError, RuntimeError):
+        pass
+    log.warning("yt-dlp: cesta souboru mimo dočasnou složku úlohy ignorována (%r)", fp[:300])
+    return None
+
 PROG = ("download:VDPROG %(progress.status)s|%(progress.downloaded_bytes)s|%(progress.total_bytes)s|"
         "%(progress.total_bytes_estimate)s|%(progress.speed)s|%(progress.eta)s|%(info.format_id)s")
 
@@ -298,7 +315,9 @@ async def _download(url, info, ctx: Ctx, staging: Path, name: str, rate_bps, on_
                     on_progress(progress=1.0, speed=None, eta=None, phase="post", **({"downloaded": done, "total": done} if done else {}))
                 continue
             if line.startswith("VDFILE "):
-                filepath = line[7:].strip()
+                fp_ok = staged_path(line[7:].strip(), staging)
+                if fp_ok:
+                    filepath = fp_ok
                 continue
             if "has already been recorded in the archive" in line:
                 skipped = "archive"

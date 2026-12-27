@@ -228,9 +228,13 @@ def test_manual_rollback_refuses_newer_schema_without_flag(store, tmp_path):
     with pytest.raises(au.UpdateError, match="--restore-db"):
         store.rollback("ruční")
     assert store.state()["current"] == "9.9.9"        # nic se nezměnilo
-    # po mark_healthy už není probation, a tím ani záloha → ani s příznakem nejde obnovit
-    with pytest.raises(au.UpdateError, match="záloha"):
-        store.rollback("ruční", restore_db=True)
+    # po mark_healthy už není probation, ale cesta k záloze zůstává (db_backups) → s příznakem se obnoví
+    r = store.rollback("ruční", restore_db=True)
+    assert r["restored_db"] is True and store.state()["current"] is None
+    c = sqlite3.connect(store.db_path)
+    assert c.execute("pragma user_version").fetchone()[0] == latest
+    assert c.execute("select count(*) from t").fetchone()[0] == 1
+    c.close()
 
 
 def test_manual_rollback_without_schema_change_keeps_db(store, tmp_path):

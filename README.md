@@ -343,7 +343,7 @@ Aktualizovaný kód leží v datové složce (`/data/app/<verze>/`), takže pře
   dál, než zná stará) se obnoví záloha databáze; poškozená databáze zůstane vedle jako `viddown.db.failed-<verze>`.
   Ruční restart ve zkušební době se do počtu nezapočítává. O návratu se dozvíte bannerem v GUI a zprávou v Telegramu.
 - Starší nainstalovaná verze se po `pull` novějšího obrazu zahodí sama (obraz je stejně nový nebo novější).
-- Migrace databáze jsou jen přidávací (nové sloupce a tabulky), jinak by návrat na starší verzi nešel.
+- Migrace databáze jsou přidávací (nové sloupce a tabulky), ale každá zvyšuje verzi schématu a starší verze takovou databázi odmítne. Návrat na předchozí verzi (`viddown app rollback`) tedy databázi zachová, jen když nová verze verzi schématu nezvýšila. Když ji zvýšila (např. migrace 16), návrat je možný jen s `--restore-db`, který obnoví zálohu pořízenou těsně před přepnutím (`app/db-before-<verze>.sqlite`), i po skončení zkušební doby. Vše, co vzniklo od přepnutí (fronta, historie, odběry), se tím ztratí. Ve zkušební době to při nezdařeném startu udělá automatický návrat sám.
 
 **Ruční ovládání** (`docker exec viddown viddown app …`)
 
@@ -429,6 +429,32 @@ Ve skupinovém chatu smějí bota ovládat jen uživatelé uvedení v nastavení
 3. Napište botovi. Odpoví vaším chat ID – vložte ho do pole **Povolené chat ID**.
 
 Použijte samostatného bota: jeden token nemůže číst zprávy ve dvou aplikacích zároveň.
+
+## Novinky ve verzi 0.7.1
+
+- **Menu Logy:** historie aplikačního logu s filtrem stáří (výchozí 24 h), úrovně a textu, mazání záznamů starších než zvolená doba a export do TXT.
+- **Odběr kanálu YouTube do podsložek podle playlistů:** volba u odběru. Video z veřejného playlistu kanálu se uloží do podsložky s jeho názvem; patří-li do více playlistů, vyhrává ten na konci záložky Playlisty (nejstarší vytvořený). Playlisty se načítají jen při nových videích, nejvýš jednou za 30 minut až 12 hodin; chyba jednoho playlistu odběr nezastaví.
+- **Pozastavený odběr zastaví i svá videa ve frontě** (rozpracovaná se přeruší a po zapnutí pokračují).
+- **Mazání historie i z archivu stažených:** přepínač v liště historie (výchozí vypnutý). Platí jen pro vybrané nebo aktuálně zobrazené záznamy; záznamy se smažou úplně, video se vyřadí z archivu a odběr ho při další kontrole stáhne znovu (nový název s datem, nové třídění). Starý soubor na disku zůstane, nový dostane `(2)`.
+- **Datum v názvu:** `{datum}` bere `upload_date`, jinak `release_date`, čas `timestamp` nebo datum nahrání u Keep2Share.
+- **Keep2Share:** údaje o souboru ve frontě, důvod a délka čekání v logu, na kartě i v Telegramu, volba stahování s účtem (výchozí bez účtu).
+- **Odstraněno:** OCR, archiv captcha a obecné nastavení proxy.
+- **Bezpečnost a výkon:** viz Podrobnosti (hlavičky proti vložení do rámu, limity nahrávání, miniatury odběrů přes aplikaci, ochrana sítě prohlížeče sniffer, kontrolní součty enginů, rychlejší proud událostí a výběr úloh).
+
+## MCP server pro čtení stavu (Claude)
+
+Aplikaci na NAS může číst i Claude (Claude Code a další klienti MCP): fronta, detail úlohy, historie, logy s filtrem, odběry, enginy a nastavení.
+**Jen čtení**: nic nezmění, nestahuje soubory a hesla, tokeny ani cookies nevydá.
+
+1. V **Nastavení › Přístup a síť** zvolte **Klíč API jen pro čtení › Vytvořit**. Klíč se ukáže jen jednou (v souboru zůstává jen jeho otisk); nový klíč starý zneplatní, **Zrušit klíč** ho vypne.
+2. Tamtéž si stáhněte **MCP server** (tlačítko **Stáhnout**; **Zobrazit** ukáže soubor včetně popisu nástrojů). Je to jediný soubor přesně pro verzi vaší aplikace, potřebuje Python 3.10+ a balíček `httpx`. Aplikace musí být z počítače s klientem dosažitelná (adresa NAS a port); ven na internet ji nevystavujte.
+3. Zaregistrujte server (klíč vložte sami):
+
+```bash
+claude mcp add viddown --env VIDDOWN_URL=http://<IP NAS>:8765 --env VIDDOWN_TOKEN=<klíč> -- python3 /cesta/k/viddown_mcp_server.py
+```
+
+Nástroje: `viddown_status`, `viddown_queue`, `viddown_job`, `viddown_history`, `viddown_logs`, `viddown_subscriptions`, `viddown_engines`, `viddown_settings`, `viddown_stats` a diagnostika: `viddown_diag_job` (úplný záznam úlohy, archiv, složky, soubor), `viddown_diag_archive` (je video v archivu stažených?), `viddown_diag_env` (fronta, pauzy webů, složky a místo, databáze, nastavení) a `viddown_diag_subscription`. Tajné údaje (cookies, hlavičky, tokeny, hesla) se v odpovědích nahrazují `***`.
 
 ## Kde jsou data
 

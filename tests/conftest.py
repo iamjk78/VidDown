@@ -33,3 +33,14 @@ def _clean_viddown_env(monkeypatch):
     for k in list(os.environ):
         if k.startswith("VIDDOWN_"):
             monkeypatch.delenv(k, raising=False)
+
+
+@pytest.fixture(autouse=True)
+def _clean_playlist_cache(monkeypatch):
+    """Mapa playlistů odběrů je v paměti procesu: před i po každém testu se vyčistí (ID odběrů se v testech opakují).
+    Pauza mezi dotazy na playlisty je v testech nulová; skutečnou pauzu ověřuje samostatná zkouška."""
+    from viddown import subscriptions
+    subscriptions._pl_cache.clear()
+    monkeypatch.setattr(subscriptions, "PLAYLIST_QUERY_GAP", 0.0)
+    yield
+    subscriptions._pl_cache.clear()

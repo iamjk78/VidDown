@@ -66,6 +66,10 @@ def target_available(path: str) -> tuple[bool, str]:
 log = logging.getLogger("viddown.runner")
 RETRY_DELAYS = [60, 300, 900]
 DISK_TIMEOUT = 8.0          # nejdéle tak dlouho čeká tick na zjištění volného místa (zaseknutý síťový disk)
+DISK_RESUME_MARGIN = 1024 ** 3   # fronta pozastavená kvůli místu se sama obnoví až při limitu + 1 GB (hystereze)
+SHUTDOWN_WAIT = 20.0        # celkový strop čekání na doběhnutí přerušených úloh při vypnutí (docker stop_grace_period je 60 s)
+QUEUE_PAGE = 200            # výběr úloh ke spuštění po stránkách (podle pos), nejvýše QUEUE_PAGES stránek za tick
+QUEUE_PAGES = 20
 
 
 class Runner:
@@ -92,6 +96,7 @@ class Runner:
         self._disk_warned = False
         self._target_checked = -1e9
         self.captcha_sender = None                          # async (jid, obrázek) -> None; posílá captchu uživateli (Telegram)
+        self.k2s_ask_why: dict[int, str] = {}                 # jid -> proč se captcha nezískala/neodeslala/nedočkala odpovědi (pro kartu a Telegram)
         self.k2s_notes: dict[int, tuple[str, float]] = {}     # jid -> (poslaný důvod čekání, kdy): ať se v Telegramu neopakuje
         self.k2s_waiters: dict[int, asyncio.Future] = {}    # jid -> čekání na odpověď na captchu
         self.k2s_pending: dict[int, dict] = {}              # jid -> nevyřešená captcha {ch, img, fut, sent}: posílá se jen jednou
@@ -147,7 +152,7 @@ class Runner:
                 await self.tick()
                 if time.time() - last_purge > 3600:
                     last_purge = time.time()
-                    self.db.purge_older(int(self.settings.get("history_days", 0)))
+                    self.db.purge_older(self.settings.get("history_days", 0))      # neplatnou/zápornou hodnotu ošetří purge_older
             except Exception:  # noqa: BLE001
                 log.exception("tick")
             try:
@@ -157,14 +162,19 @@ class Runner:
         await self.shutdown()
 
     async def shutdown(self) -> None:
-        for jid, (task, holder) in list(self.running.items()):
+        items = list(self.running.items())
+        for jid, _ in items:
             self.stop_reason[jid] = "shutdown"
-            await holder.stop()
-        for task, _ in list(self.running.values()):
-            try:
-                await asyncio.wait_for(task, 10)
-            except Exception:  # noqa: BLE001
+        # zastavit všechny procesy najednou a čekat souběžně s jedním stropem (postupné čekání by trvalo n × limit
+        # a Docker by kontejner po stop_grace_period zabil dřív, než se úlohy vrátí do fronty)
+        await asyncio.gather(*(holder.stop() for _, (_, holder) in items), return_exceptions=True)
+        tasks = [task for _, (task, _) in items]
+        if tasks:
+            _done, pending = await asyncio.wait(tasks, timeout=SHUTDOWN_WAIT)
+            for task in pending:
                 task.cancel()
+            if pending:
+                await asyncio.wait(pending, timeout=2)
         # úlohy přerušené ve fázi metadat se vrátí do fronty (jinak to udělá recover při startu)
         self.db.update_where("status='running'", (), status="queued", speed=None, eta=None)
         await self._finish_cancelling_async()
@@ -186,9 +196,10 @@ class Runner:
 
     def _cleanup_staging(self) -> None:
         """Dokončí zrušení úloh, které zůstaly ve stavu 'cancelling', a uklidí osiřelé dočasné složky."""
-        for j in self.db.query("select id from jobs where status='cancelling'"):
-            self._rm(self.staging(j["id"]))
-            self.db.update(j["id"], status="cancelled", finished_at=time.time(), speed=None, eta=None)
+        rows = self.db.query("select id, url, info, stage from jobs where status='cancelling'")
+        if rows:
+            self._drop_stagings_now(rows)                                  # běží ve vlákně (viz _finish_cancelling_async)
+            self.db.update_where("status='cancelling'", (), status="cancelled", finished_at=time.time(), speed=None, eta=None)
         base = self.staging(0).parent
         if base.exists():
             active = {j["id"] for j in self.db.query("select id from jobs where status in ('queued','running','new','probing','confirm')")}
@@ -235,7 +246,7 @@ class Runner:
             reason = None
             if j is None or j["status"] == "cancelling":
                 reason = "cancel"
-            elif j["paused"]:
+            elif j["paused"] or self._sub_off(j):
                 reason = "pause"
             elif qpaused and hard:
                 reason = "queue"
@@ -256,6 +267,9 @@ class Runner:
                 self.emit("on_notice", "disk", free=disk["temp_free"] if disk["low"] == "temp" else disk["target_free"])
             return
         self._disk_warned = False
+        if qpaused and self._disk_resume(s, disk):
+            qpaused = self.queue_paused()
+            hard = self.pause_is_hard()
 
         # 3) automatické aktualizace enginů
         if s.get("engine_auto_update") and (self._engine_task is None or self._engine_task.done()):
@@ -293,7 +307,8 @@ class Runner:
         # 4a) pomalý pruh Keep2Share: jedna položka najednou, nezabírá sloty běžného stahování (viz `_dl_k2s`)
         if s.get("k2s_enabled", True) and not self._k2s_busy():
             for cand in self.db.query(
-                    "select * from jobs where status='queued' and paused=0 and (not_before is null or not_before<=?) "
+                    "select * from jobs where status='queued' and paused=0 and (not_before is null or not_before<=?)"
+                    " and (sub_id is null or sub_id not in (select id from subscriptions where enabled=0)) "
                     "and (url like '%k2s.cc/%' or url like '%keep2share.cc/%') order by pos limit 50", (now,)):
                 if not self.is_k2s(cand["url"]):
                     continue
@@ -306,15 +321,22 @@ class Runner:
         slots = self.eff_concurrency(s) - self._normal_running()
         if slots <= 0:
             return
-        self.host_pause = {k: v for k, v in self.host_pause.items() if v["until"] > now or v.get("n")}
-        for offset in range(0, 4000, 200):                                    # po stránkách: pozastavený web nesmí zablokovat frontu ostatním
+        # `_complete` (ve vlákně) z host_pause odebírá: iterace přes kopii a mazání po klíči (ne přiřazení nového slovníku)
+        for k, v in list(self.host_pause.items()):
+            if not (v["until"] > now or v.get("n")):
+                self.host_pause.pop(k, None)
+        last = (float("-inf"), 0)
+        for _page in range(QUEUE_PAGES):                                      # po stránkách: pozastavený web nesmí zablokovat frontu ostatním
             if slots <= 0:
                 break
+            # stránkování podle klíče (pos, id) místo OFFSET: index jobs_queued_pos, bez přečtení a seřazení předchozích stránek
             rows = self.db.query(
                 "select * from jobs where status='queued' and paused=0 and (not_before is null or not_before<=?) "
-                "order by pos limit 200 offset ?", (now, offset))
+                "and (sub_id is null or sub_id not in (select id from subscriptions where enabled=0)) "
+                "and pos>=? and (pos>? or id>?) order by pos, id limit ?", (now, last[0], last[0], last[1], QUEUE_PAGE))
             if not rows:
                 break
+            last = (rows[-1]["pos"], rows[-1]["id"])
             for job in rows:
                 if slots <= 0:
                     break
@@ -352,7 +374,27 @@ class Runner:
     def host_pauses(self) -> list[dict]:
         """Pozastavené weby (omezení ze strany webu) pro GUI."""
         now = time.time()
-        return [{"host": h, "until": v["until"], "reason": v.get("reason")} for h, v in self.host_pause.items() if v["until"] > now]
+        return [{"host": h, "until": v["until"], "reason": v.get("reason")} for h, v in list(self.host_pause.items()) if v["until"] > now]
+
+    def _disk_resume(self, s: dict, disk: dict) -> bool:
+        """Fronta pozastavená kvůli místu (důvod „disk“) se po uvolnění místa sama obnoví – s hysterezí limit + 1 GB, ať se
+        při hodnotě kolem limitu nepřepíná pořád dokola. Cíl s nespolehlivým údajem o místě (viz util.free_space) se
+        neobnovuje sám (přesun by znovu narazil na plný disk); to zůstává na uživateli. Vrací True, když frontu obnovil."""
+        if self.db.kv_get("queue_pause_reason") != "disk":
+            return False
+        need = float(s.get("min_free_gb", 2)) * 1024 ** 3 + DISK_RESUME_MARGIN
+        temp_free, target_free = disk.get("temp_free"), disk.get("target_free")
+        temp_ok = temp_free is None or temp_free >= need
+        target_ok = bool(disk.get("target_reliable")) and target_free is not None and target_free >= need
+        if self.db.kv_get("disk_low") == "temp" and not disk.get("target_reliable"):
+            target_ok = True                                                  # plná byla dočasná složka; cíl se změřit nedá
+        if not (temp_ok and target_ok):
+            return False
+        self.db.kv_set("queue_paused", False)
+        self.db.kv_set("queue_pause_reason", None)
+        self.db.kv_set("disk_low", None)
+        log.info("volné místo se uvolnilo (dočasná složka %s B, cíl %s B), fronta pokračuje", temp_free, target_free)
+        return True
 
     def host_paused_until(self, url_or_key: str) -> float:
         """Do kdy je web pozastavený po omezení dotazů (0 = není). Platí pro stahování, kontrolu URL, náhledy, odběry i katalog."""
@@ -507,6 +549,16 @@ class Runner:
             res = {"type": "none", "error": str(e), "error_kind": classify_error(str(e))}
         finally:
             self.probing.pop(jid, None)
+        try:
+            self._after_probe(jid, res)
+        except Exception as e:  # noqa: BLE001 - úloha nesmí zůstat trvale ve stavu „probing“
+            log.exception("zpracování výsledku kontroly úlohy %s", jid)
+            cur = self.db.get(jid)
+            if cur and cur["status"] == "probing":
+                self.db.update(jid, status="failed", error=f"Zpracování výsledku kontroly selhalo: {e}", error_kind="other",
+                               finished_at=time.time())
+
+    def _after_probe(self, jid: int, res: dict) -> None:
         cur = self.db.get(jid)
         if not cur or cur["status"] != "probing":
             return  # mezitím zrušeno
@@ -568,6 +620,8 @@ class Runner:
             info = trim_info(fi)
             if old.get("playlist_index"):
                 info["playlist_index"] = old["playlist_index"]
+            # i úspěšný pokus bez miniatury se označí: jinak by výběr náhledů (thumb_url is null) vracel stejnou položku každé 2–4 s
+            info["preview_tried"] = True
             self.db.update(jid, info=info, title=cur["title"] if cur["title"] and not str(cur["title"]).startswith("http") else fi.get("title"),
                            height=ytdlp.best_height(fi), size_est=ytdlp.size_estimate(fi),
                            channel=cur["channel"] or fi.get("channel") or fi.get("uploader"),
@@ -797,7 +851,8 @@ class Runner:
             cur = self.db.get(jid)
             if reason == "cancel" or (cur and cur["status"] == "cancelling"):
                 self._scrub_sniff(jid)
-                self._rm(staging)
+                # zrušení v přebalení/přesunu: yt-dlp už video zapsal do archive.txt, ale hotový soubor se smaže → vyřadit z archivu
+                self._drop_stagings([cur or job], forget=bool(cur and cur.get("stage") in ("post", "move")))
                 thumbs.drop(self.data, jid)
                 self.db.update(jid, status="cancelled", finished_at=time.time(), speed=None, eta=None)
             else:
@@ -872,12 +927,14 @@ class Runner:
         pend = self.k2s_pending.get(jid)
         if pend is None:
             if self.captcha_sender is None:                                   # bez Telegramu nejde captchu vyřešit: úloha počká
+                self.k2s_ask_why[jid] = "Telegram není připojen, captchu není kam poslat"
                 return None, None
             try:
                 ch = await asyncio.to_thread(client.request_captcha)
                 img = await asyncio.to_thread(client.captcha_image, ch)
             except k2s.K2SError as e:
-                log.info("úloha %s: captchu nejde získat (%s)", jid, e.kind)
+                log.info("úloha %s: captchu nejde získat: kód %s, druh %s: %s", jid, e.code, e.kind, e)
+                self.k2s_ask_why[jid] = f"Keep2Share nevydal novou captchu (kód {e.code}, druh {e.kind}): {e}"[:200]
                 return None, None
             pend = {"ch": ch, "img": img, "fut": asyncio.get_running_loop().create_future(), "sent": False}
             self.k2s_pending[jid] = pend
@@ -889,6 +946,7 @@ class Runner:
                 pend["sent"] = True
             except Exception as e:  # noqa: BLE001 – Telegram není připojen nebo odeslání selhalo: počká se
                 log.warning("úloha %s: captchu nejde poslat do Telegramu: %s", jid, e)
+                self.k2s_ask_why[jid] = f"Captchu se nepodařilo poslat do Telegramu: {e}"[:200]
                 return None, None
         fut = pend["fut"]
         if not fut.done():
@@ -898,6 +956,7 @@ class Runner:
                 holder.check()
                 left = limit - time.monotonic()
                 if left <= 0:
+                    self.k2s_ask_why[jid] = f"Na captchu nepřišla odpověď do {s.get('k2s_captcha_minutes', 30) or 30} min"
                     return None, None                                         # odpověď se čeká dál, ale captcha se znovu neposílá
                 await asyncio.wait({fut}, timeout=min(1.0, left))             # probudí se hned po odpovědi nebo po nové captchě
         self.k2s_pending.pop(jid, None)
@@ -959,8 +1018,9 @@ class Runner:
                     if e.kind == "captcha":
                         ch, answer = await self._k2s_ask_captcha(job, client, holder, s)
                         if answer is None:
-                            await self._k2s_sleep(job, holder, retry, "wait",
-                                                  "Captchu se nepodařilo získat nebo odeslat, nebo vypršel čas na odpověď")
+                            why = self.k2s_ask_why.pop(job["id"], None) or "Captchu se nepodařilo získat, odeslat nebo se nedočkala odpovědi"
+                            log.info("úloha %s: bez captchy, čeká se %d s: %s", job["id"], retry, why)
+                            await self._k2s_sleep(job, holder, retry, "wait", why)
                         continue
                     if e.kind == "wait" and e.wait_seconds:                 # server řekl, jak dlouho čekat (time_wait)
                         sec = min(3600.0, max(5.0, float(e.wait_seconds)) + 5.0)
@@ -982,6 +1042,7 @@ class Runner:
             self.k2s_pending.pop(job["id"], None)
             self.k2s_waiters.pop(job["id"], None)
             self.k2s_notes.pop(job["id"], None)
+            self.k2s_ask_why.pop(job["id"], None)
             client.close()
         name = self._name(job, info)
         url_ext = PurePosixPath(unquote(urlparse(link).path)).suffix
@@ -1108,6 +1169,7 @@ class Runner:
             if e.errno in (errno.ENOSPC, errno.EDQUOT):
                 self.db.kv_set("queue_paused", True)
                 self.db.kv_set("queue_pause_reason", "disk")
+                self.db.kv_set("disk_low", "target")                        # automatické obnovení (_disk_resume) hlídá místo v cíli
                 self.emit("on_notice", "disk", free=free_space(str(target_dir))[0] or 0)     # upozornění (Telegram, GUI), ne tiché pozastavení
                 raise ResolveError(f"V cílové složce není místo ({target_dir}): {e.strerror or e}", "disk")
             raise ResolveError(f"Cílová složka není dostupná ({target_dir}): {e.strerror or e}", "target")
@@ -1138,6 +1200,37 @@ class Runner:
             return
         if isinstance(info, dict) and int(info.get("age_limit") or 0) >= 18:
             self.db.kv_set("yt_cookies_bad", None)
+
+    def _drop_stagings_now(self, jobs: list[dict], forget: bool = False) -> None:
+        """Smaže dočasné složky úloh jedním průchodem. Složka s hotovým videem čekajícím na přesun (PENDING) znamená, že
+        yt-dlp video už zapsal do archive.txt – po smazání by se znovu nestáhlo, proto se z archivu vyřadí (`forget`
+        vyřadí i bez PENDING, např. při zrušení ve fázi přebalení či přesunu)."""
+        drop = []
+        for j in jobs:
+            d = self.staging(j["id"])
+            try:
+                if forget or (d / PENDING).exists():
+                    drop.append(j)
+            except OSError:
+                pass
+            shutil.rmtree(d, ignore_errors=True)
+        if drop:
+            try:
+                self.archive_forget_many(drop)
+            except OSError as e:
+                log.warning("archiv stažených nelze upravit: %s", e)
+
+    def _drop_stagings(self, jobs: list[dict], forget: bool = False) -> None:
+        """`_drop_stagings_now` ve smyčce událostí na pozadí (zaseknutý disk nesmí zmrazit GUI), jinak přímo."""
+        jobs = [j for j in jobs if j]
+        if not jobs:
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            self._drop_stagings_now(jobs, forget)
+            return
+        spawn(asyncio.to_thread(self._drop_stagings_now, jobs, forget))
 
     def _complete(self, jid: int, dest: Path, result: dict, method: str, staging: Path) -> None:
         self._scrub_sniff(jid)
@@ -1189,7 +1282,10 @@ class Runner:
     def _failed(self, jid: int, msg: str, kind: str, staging: Path) -> None:
         job = self.db.get(jid)
         if not job or job["status"] in ("cancelling", "cancelled"):      # uživatel úlohu mezitím zrušil: chyba ji nesmí oživit
-            self._rm(staging)
+            if job:
+                self._drop_stagings([job])                              # hotové video (PENDING) se maže → vyřadit i z archivu
+            else:
+                self._rm(staging)
             if job:
                 self.db.update(jid, status="cancelled", finished_at=time.time(), speed=None, eta=None)
             return
@@ -1266,19 +1362,44 @@ class Runner:
         return jid, True
 
     def cancel(self, jid: int) -> None:
-        job = self.db.get(jid)
-        if not job:
-            return
-        targets = [job] + (self.db.children(jid) if job["kind"] != "video" else [])
-        for j in targets:
-            if j["status"] == "running":
-                self.db.update(j["id"], status="cancelling")
-            elif j["status"] in ("new", "probing", "confirm", "queued", "expanded"):
-                self._rm(self.staging(j["id"]))
-                self._scrub_sniff(j["id"])                               # cookies ze sniffu se nesmí nechat v databázi ani u zrušené úlohy
-                self.db.update(j["id"], status="cancelled", finished_at=time.time())
-                if j["status"] == "probing" and j["id"] in self.probing:
-                    self.probing[j["id"]].cancel()
+        """Zruší úlohu (u playlistu i jeho videa). Hromadně v jedné transakci: velký playlist nesmí otevírat spojení na každé video."""
+        now = time.time()
+        with self.db.conn() as c:
+            c.execute("begin immediate")
+            job = c.execute("select id, kind from jobs where id=?", (jid,)).fetchone()
+            if not job:
+                c.execute("rollback")
+                return
+            where = "id=?" if job["kind"] == "video" else "(id=? or parent_id=?)"
+            args = (jid,) if job["kind"] == "video" else (jid, jid)
+            rows = [dict(r) for r in c.execute(f"select id, url, status, method, info, stage from jobs where {where}", args)]
+            c.execute(f"update jobs set status='cancelling', updated_at=? where {where} and status='running'", (now, *args))
+            waiting = [r for r in rows if r["status"] in ("new", "probing", "confirm", "queued", "expanded")]
+            if waiting:
+                c.execute(f"update jobs set status='cancelled', finished_at=?, updated_at=? where {where} "
+                          "and status in ('new','probing','confirm','queued','expanded')", (now, now, *args))
+            for r in waiting:                                    # cookies ze sniffu se nesmí nechat v databázi ani u zrušené úlohy
+                if r["method"] == "sniffer" or "sniff" in (r["info"] or ""):
+                    info = self._without_sniff_cookies(r["info"])
+                    if info is not None:
+                        c.execute("update jobs set info=? where id=?", (info, r["id"]))
+            c.execute("commit")
+        self._drop_stagings(waiting)                             # dočasné složky jedním průchodem (s PENDING i vyřazení z archivu)
+        for r in waiting:
+            if r["status"] == "probing" and r["id"] in self.probing:
+                self.probing[r["id"]].cancel()
+
+    @staticmethod
+    def _without_sniff_cookies(raw: str | None) -> str | None:
+        """Info bez cookies ze sniffu (JSON), nebo None, když v něm žádné nejsou."""
+        try:
+            info = json.loads(raw) if raw else {}
+        except ValueError:
+            return None
+        sn = info.get("sniff") if isinstance(info, dict) else None
+        if isinstance(sn, dict) and sn.pop("cookies", None) is not None:
+            return json.dumps(info, ensure_ascii=False)
+        return None
 
     def set_paused(self, jid: int, paused: bool) -> None:
         job = self.db.get(jid)
@@ -1288,13 +1409,50 @@ class Runner:
         if job["kind"] != "video":
             self.db.update_where("parent_id=? and status in ('queued','running')", (jid,), paused=1 if paused else 0)
 
+    def _sub_off(self, job: dict) -> bool:
+        """Úloha patří k pozastavenému odběru: nespustí se a rozpracovaná se přeruší (i když nebyla označená jako pozastavená)."""
+        sid = job.get("sub_id")
+        if not sid:
+            return False
+        sub = self.db.sub_get(sid)
+        return bool(sub) and not sub["enabled"]
+
+    def pause_subscription_jobs(self, sid: int, paused: bool) -> int:
+        """Pozastavení odběru zastaví i jeho videa ve frontě: čekající se nespustí a rozpracovaná se přeruší (pokračují po zapnutí).
+        Pozastaví se jen to, co ještě nebylo pozastavené ručně; po zapnutí odběru se obnoví právě to, co pozastavil odběr."""
+        key = f"sub_paused_jobs:{sid}"
+        live = "('new','probing','queued','running')"
+        now = time.time()
+        with self.db.conn() as c:                                # hromadně v jedné transakci (odběr může mít tisíce videí)
+            c.execute("begin immediate")
+            r = c.execute("select value from kv where key=?", (key,)).fetchone()
+            try:
+                stored = [int(x) for x in (json.loads(r["value"]) if r else None) or []]
+            except (ValueError, TypeError):
+                stored = []
+            if paused:
+                ids = [x["id"] for x in c.execute(
+                    f"select id from jobs where sub_id=? and kind='video' and paused=0 and status in {live}", (sid,))]
+                if ids:
+                    c.execute("update jobs set paused=1, updated_at=? where id in (select value from json_each(?))",
+                              (now, json.dumps(ids)))
+                out, keep = len(ids), sorted(set(stored) | set(ids))
+            else:
+                out = c.execute(f"update jobs set paused=0, updated_at=? where id in (select value from json_each(?)) "
+                                f"and paused<>0 and status in {live}", (now, json.dumps(stored))).rowcount if stored else 0
+                keep = []
+            c.execute("insert into kv(key,value) values(?,?) on conflict(key) do update set value=excluded.value",
+                      (key, json.dumps(keep)))
+            c.execute("commit")
+        return out
+
     def retry(self, jid: int) -> int | None:
         """Znovu zařadí URL do fronty. U staženého (např. ručně smazaného) nebo přeskočeného videa
         ho nejdřív vyřadí z archivu yt-dlp, jinak by se nové stažení přeskočilo jako „již staženo“."""
         job = self.db.get(jid)
         if not job:
             return None
-        if job["status"] in ("done", "skipped"):
+        if job["status"] in ("done", "skipped", "cancelled"):     # zrušená mohla projít archivem (zrušení v přebalení či přesunu)
             self.archive_forget(job)
         keep = {k: job[k] for k in ("sub_id", "target_dir", "subdir", "catalog_item_id") if job.get(k)}  # složka odběru a vazba na katalog zůstanou
         new_id, fresh = self.add(job["url"], source=job["source"], auto_confirm=True, **keep)
@@ -1337,15 +1495,21 @@ class Runner:
     def archive_forget_many(self, jobs: list[dict]) -> int:
         """Odebere videa z archivu stažených (archive.txt, řádky „extractor id“) jedním přepsáním souboru.
         Vrací počet odebraných řádků."""
-        keys = {k for k in (self._archive_key(j) for j in jobs) if k[0]}
+        keys: dict[str, set[str]] = {}                         # id videa -> extractory (O(řádky), ne O(řádky × klíče))
+        for v, e in (self._archive_key(j) for j in jobs):
+            if v:
+                keys.setdefault(v, set()).add(e)
         arch = self.data / "archive.txt"
         if not keys or not arch.exists():
             return 0
         lines = arch.read_text(encoding="utf-8").splitlines()
 
         def hit(line: str) -> bool:
-            low, vid = line.lower(), line.split(" ", 1)[-1].strip()
-            return any(vid == v and (not e or low.startswith(e + " ")) for v, e in keys)
+            exts = keys.get(line.split(" ", 1)[-1].strip())
+            if not exts:
+                return False
+            low = line.lower()
+            return any(not e or low.startswith(e + " ") for e in exts)
         keep = [l for l in lines if not hit(l)]
         if len(keep) == len(lines):
             return 0

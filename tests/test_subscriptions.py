@@ -590,3 +590,179 @@ def test_bulk_cancel_queue_items(client):
     assert rt.db.get(kids[1])["status"] == "queued"
     assert c.post("/api/jobs/bulk-cancel", json={"ids": [p, kids[1]]}).json()["cancelled"] == 1   # položka už padla s playlistem
     assert all(rt.db.get(k)["status"] == "cancelled" for k in kids) and rt.db.get(p)["status"] == "cancelled"
+
+
+# --- třídění do podsložek podle playlistů kanálu -----------------------------------------------------
+YT = "https://www.youtube.com/@Kanal"
+
+
+def yt_probe(videos, playlists, calls):
+    """Falešné yt-dlp: kanál (videos), záložka playlistů (nejnovější první) a obsah playlistů."""
+    async def probe(url, ctx, timeout=300, playlist_end=None):
+        calls.append(url)
+        if url == f"{YT}/videos":
+            return {"entries": videos}
+        if url == f"{YT}/playlists":
+            return {"entries": [{"id": k, "title": t, "url": f"https://www.youtube.com/playlist?list={k}"} for k, (t, _) in playlists.items()]}
+        for k, (_, ids) in playlists.items():
+            if url.endswith(k):
+                return {"entries": [{"id": i} for i in ids]}
+        raise ResolveError("neznámá adresa", "other")
+    return probe
+
+
+def yt_sub(rt, tmp_path, by_playlist=1):
+    return rt.db.sub_add(YT, str(tmp_path / "odber"), kind="channel", title="Kanál", since=None, by_playlist=by_playlist)
+
+
+def test_channel_videos_go_to_oldest_playlist_subfolder(rt, tmp_path, monkeypatch):
+    subs._pl_cache.clear()
+    sid = yt_sub(rt, tmp_path)
+    videos = [entry("a", "2026-11-09"), entry("b", "2026-11-08"), entry("c", "2026-11-07")]
+    playlists = {"PLnew": ("Novinky", ["a", "b"]), "PLold": ("Základy: úvod/1", ["b"])}    # PLold je na konci záložky = nejstarší
+    calls: list = []
+    monkeypatch.setattr(subs.ytdlp, "probe", yt_probe(videos, playlists, calls))
+    assert run(subs.check(rt, sid))["queued"] == 3
+    dirs = {j["url"].rsplit("/", 1)[1]: j["target_dir"] for j in rt.db.query("select * from jobs")}
+    base = tmp_path / "odber"
+    assert dirs["a"] == str(base / "Novinky")                  # jen v novějším playliste
+    assert Path(dirs["b"]).parent == base and Path(dirs["b"]).name.startswith("Základy") and "/" not in Path(dirs["b"]).name   # ve dvou: nejstarší
+    assert dirs["c"] == str(base)                              # v žádném playlistu: hlavní složka odběru
+    n = len(calls)
+    videos.insert(0, entry("e", "2026-11-10"))                 # nové video mimo mapu krátce po načtení: mapa z paměti, hlavní složka
+    assert run(subs.check(rt, sid))["queued"] == 1
+    assert not [c for c in calls[n:] if "playlist" in c]       # mapa je v paměti, playlisty se znovu nenačítají (odstup načtení)
+    assert rt.db.query("select target_dir from jobs where url like '%/e'")[0]["target_dir"] == str(base)
+    n = len(calls)
+    videos.insert(0, entry("d", "2026-11-11"))
+    playlists["PLnew"][1].append("d")                          # nové video přibylo do playlistu
+    t, m, full = subs._pl_cache[sid]
+    subs._pl_cache[sid] = (t - subs.PLAYLIST_REFRESH_GAP - 1, m, full)   # od posledního načtení uplynul minimální odstup
+    assert run(subs.check(rt, sid))["queued"] == 1
+    assert [c for c in calls[n:] if c.endswith("/playlists")]  # video chybělo v mapě: načetla se znovu
+    assert rt.db.query("select target_dir from jobs where url like '%/d'")[0]["target_dir"] == str(base / "Novinky")
+
+
+def test_playlist_sorting_off_does_not_touch_playlists(rt, tmp_path, monkeypatch):
+    subs._pl_cache.clear()
+    sid = yt_sub(rt, tmp_path, by_playlist=0)
+    calls: list = []
+    monkeypatch.setattr(subs.ytdlp, "probe", yt_probe([entry("a", "2026-11-09")], {"PL1": ("X", ["a"])}, calls))
+    assert run(subs.check(rt, sid))["queued"] == 1
+    assert rt.db.query("select target_dir from jobs")[0]["target_dir"] == str(tmp_path / "odber")
+    assert not [c for c in calls if "playlist" in c]
+
+
+def test_playlist_lookup_failure_queues_nothing_and_retries(rt, tmp_path, monkeypatch):
+    subs._pl_cache.clear()
+    sid = yt_sub(rt, tmp_path)
+    good = yt_probe([entry("a", "2026-11-09")], {"PL1": ("X", ["a"])}, [])
+
+    async def failing(url, ctx, timeout=300, playlist_end=None):
+        if url.endswith("/playlists"):
+            raise ResolveError("Sign in to confirm you're not a bot", "other")
+        return await good(url, ctx, timeout, playlist_end)
+    monkeypatch.setattr(subs.ytdlp, "probe", failing)
+    r = run(subs.check(rt, sid))
+    assert "error" in r and not rt.db.query("select 1 from jobs")
+    assert "Playlisty kanálu" in rt.db.sub_get(sid)["last_error"]
+    monkeypatch.setattr(subs.ytdlp, "probe", good)              # příště se podaří a video jde do správné složky
+    assert run(subs.check(rt, sid))["queued"] == 1
+    assert rt.db.query("select target_dir from jobs")[0]["target_dir"] == str(tmp_path / "odber" / "X")
+
+
+def test_api_by_playlist_flag_only_for_channels(client, tmp_path):
+    c, rt = client
+    ch = rt.db.sub_add(YT, str(tmp_path / "a"), kind="channel", title="K")
+    pl = rt.db.sub_add("https://www.youtube.com/playlist?list=PL1", str(tmp_path / "b"), kind="playlist", title="P")
+    assert c.get(f"/api/subscriptions/{ch}").json()["by_playlist"] == 0
+    assert c.put(f"/api/subscriptions/{ch}", json={"by_playlist": True}).json()["by_playlist"] == 1
+    assert c.put(f"/api/subscriptions/{ch}", json={"by_playlist": False}).json()["by_playlist"] == 0
+    assert c.put(f"/api/subscriptions/{pl}", json={"by_playlist": True}).json()["by_playlist"] == 0      # u playlistu to nedává smysl
+
+
+def test_pausing_subscription_pauses_its_jobs_and_resume_restores_only_those(client, tmp_path):
+    c, rt = client
+    sid = rt.db.sub_add("https://example.com/c", str(tmp_path / "a"), kind="channel", title="K")
+    other = rt.db.sub_add("https://example.com/d", str(tmp_path / "b"), kind="channel", title="D")
+    queued = rt.db.add("https://example.com/v1", status="queued", sub_id=sid, kind="video")
+    running = rt.db.add("https://example.com/v2", status="running", sub_id=sid, kind="video")
+    manual = rt.db.add("https://example.com/v3", status="queued", sub_id=sid, kind="video", paused=1)     # ručně pozastavené dřív
+    done = rt.db.add("https://example.com/v4", status="done", sub_id=sid, kind="video", finished_at=1.0)
+    foreign = rt.db.add("https://example.com/v5", status="queued", sub_id=other, kind="video")
+    assert c.put(f"/api/subscriptions/{sid}", json={"enabled": False}).json()["enabled"] == 0
+    assert rt.db.get(queued)["paused"] == 1 and rt.db.get(running)["paused"] == 1          # čekající i rozpracované se zastaví
+    assert rt.db.get(foreign)["paused"] == 0 and rt.db.get(done)["paused"] == 0
+    assert c.put(f"/api/subscriptions/{sid}", json={"enabled": False}).status_code == 200    # opakované vypnutí nic nemění
+    assert c.put(f"/api/subscriptions/{sid}", json={"enabled": True}).json()["enabled"] == 1
+    assert rt.db.get(queued)["paused"] == 0 and rt.db.get(running)["paused"] == 0
+    assert rt.db.get(manual)["paused"] == 1                                                 # ruční pozastavení zůstává
+
+
+def test_jobs_of_paused_subscription_never_start_even_without_pause_flag(rt, tmp_path, monkeypatch):
+    """Skutečný výběr v `tick`: video pozastaveného odběru (bez příznaku paused) se nespustí, ostatní ano;
+    rozpracované video pozastaveného odběru `tick` přeruší s důvodem „pause“."""
+    rt.settings.update({"concurrency": 3, "queue_previews": False, "subscription_check_hours": 0})
+    started = []
+
+    async def fake_execute(jid, holder):
+        started.append(jid)
+        rt.running.pop(jid, None)
+
+    monkeypatch.setattr(rt, "_execute", fake_execute)
+    sid = add_sub(rt, tmp_path)
+    rt.db.sub_update(sid, enabled=0)
+    off = rt.db.add("https://example.com/off", status="queued", sub_id=sid, kind="video")       # první ve frontě
+    on = rt.db.add("https://example.com/on", status="queued", kind="video")
+    assert rt._sub_off(rt.db.get(off)) is True and rt._sub_off(rt.db.get(on)) is False
+
+    async def go():
+        await rt.tick()
+        await asyncio.sleep(0.01)
+    run(go())
+    assert started == [on]
+    assert rt.db.get(off)["status"] == "queued" and rt.db.get(off)["paused"] == 0
+
+    # rozpracované video pozastaveného odběru se přeruší (i bez příznaku paused)
+    stopped = []
+
+    class H:
+        async def stop(self):
+            stopped.append(1)
+
+    busy = rt.db.add("https://example.com/busy", status="running", sub_id=sid, kind="video")
+
+    async def go_running():
+        async def idle():
+            await asyncio.sleep(0)
+        rt.running[busy] = (asyncio.ensure_future(idle()), H())
+        await rt.tick()
+        await asyncio.sleep(0.01)
+        rt.running.pop(busy, None)
+    run(go_running())
+    assert rt.stop_reason.get(busy) == "pause" and stopped == [1]
+    assert off not in started                                                                 # ani druhý tick ho nespustil
+
+    rt.db.sub_update(sid, enabled=1)                                                          # po zapnutí odběru se spustí
+    assert rt._sub_off(rt.db.get(off)) is False
+    run(go())
+    assert off in started
+
+
+def test_deleting_history_with_archive_lets_subscription_download_again(client, tmp_path, monkeypatch):
+    c, rt = client
+    sid = add_sub(rt, tmp_path, since=None)
+    monkeypatch.setattr(subs.ytdlp, "probe", fake_probe({"https://example.com/c": [entry("a", "2026-11-09"), entry("b", "2026-11-08")]}))
+    (rt.data / "archive.txt").write_text("generic a\ngeneric b\n")
+    ja = rt.db.add("https://example.com/watch/a", status="done", sub_id=sid, finished_at=1.0, info={"id": "a", "extractor_key": "Generic"})
+    jb = rt.db.add("https://example.com/watch/b", status="done", sub_id=sid, finished_at=1.0, info={"id": "b", "extractor_key": "Generic"})
+    assert run(subs.check(rt, sid))["queued"] == 0                                      # obě už jsou stažené
+    # jen z historie: záznam zůstane skrytý a archiv drží, nic se nestáhne znovu
+    c.request("DELETE", "/api/history", json={"ids": [ja], "view": sid})
+    assert run(subs.check(rt, sid))["queued"] == 0
+    # se zrušením archivu: záznam zmizí úplně, video je z archivu pryč a odběr ho zařadí znovu
+    r = c.request("DELETE", "/api/history", json={"ids": [jb], "view": sid, "forget_archive": True}).json()
+    assert r["deleted"] == 1 and r["archive_removed"] == 1
+    assert rt.db.get(jb) is None and "generic b" not in (rt.data / "archive.txt").read_text()
+    assert run(subs.check(rt, sid))["queued"] == 1
+    assert rt.db.query("select url from jobs where status='queued'")[0]["url"].endswith("/b")

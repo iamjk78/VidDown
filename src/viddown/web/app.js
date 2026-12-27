@@ -135,6 +135,12 @@ let ariaPending = false;
 function ariaSync() {
   ariaPending = false;
   $$('.seg > button, button.chip').forEach(b => { const on = b.classList.contains('on') ? 'true' : 'false'; if (b.getAttribute('aria-pressed') !== on) b.setAttribute('aria-pressed', on); });
+  $$('button.toggle').forEach(b => {                                         // vypínače: role switch se stavem podle třídy on
+    const on = b.classList.contains('on') ? 'true' : 'false';
+    if (b.getAttribute('role') !== 'switch') b.setAttribute('role', 'switch');
+    if (b.getAttribute('aria-checked') !== on) b.setAttribute('aria-checked', on);
+    if (b.hasAttribute('aria-pressed')) b.removeAttribute('aria-pressed');   // u role switch platí aria-checked
+  });
 }
 new MutationObserver(() => { if (!ariaPending) { ariaPending = true; requestAnimationFrame(ariaSync); } })
   .observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class'] });
@@ -198,7 +204,7 @@ function render() {
   renderSide();
   const freshSettings = async () => { const r = await act(() => api('/api/settings')); if (r) App.settings = r; if (App.view === 'settings') renderSettings(); };
   const views = { queue: renderQueue, history: () => renderHistory(), subs: () => (App.args[0] === 'new' ? renderSubNew() : renderSubs()), sub: renderSub, stats: renderStats,
-    settings: freshSettings, engines: renderEngines, help: renderHelp, catalog: renderCatalog };
+    settings: freshSettings, engines: renderEngines, logs: renderLogs, help: renderHelp, catalog: renderCatalog };
   const wide = App.view === 'catalog';                                      // Katalog využije celou šířku okna (ostatní obrazovky zůstávají vystředěné)
   $('#main').classList.toggle('wide', wide); $('#appbn').classList.toggle('wide', wide);
   (views[App.view] || renderQueue)();
@@ -211,7 +217,7 @@ function renderSide() {
   const n = st ? st.queue.filter(j => j.kind === 'video' && j.status !== 'running' || j.status === 'running').length : 0;
   const subs = subList(), subN = subs.reduce((a, x) => a + x.queued + x.running, 0);
   const nav = [['queue', 'list', T('Fronta', 'Queue'), n], ['history', 'history', T('Historie', 'History')], ['subs', 'rss', T('Odběry', 'Subscriptions'), subN], ['catalog', 'film', T('Katalog', 'Catalog')], ['stats', 'chart', T('Statistiky', 'Statistics')],
-    ['settings', 'settings', T('Nastavení', 'Settings')], ['engines', 'cpu', T('Enginy', 'Engines')], ['help', 'help', T('Nápověda', 'Help')]];
+    ['settings', 'settings', T('Nastavení', 'Settings')], ['engines', 'cpu', T('Enginy', 'Engines')], ['logs', 'terminal', T('Logy', 'Logs')], ['help', 'help', T('Nápověda', 'Help')]];
   const subNav = subs.length ? `<div class="subnav">${subs.map(x => `<button class="nav sub ${App.view === 'sub' && +App.args[0] === x.id ? 'on' : ''}" data-go="sub/${x.id}" title="${esc(x.title || x.url)}">
     <span class="dot ${x.last_error ? 'r' : x.pending ? 'y' : x.enabled ? 'g' : ''}"></span><span class="ell">${esc(x.title || x.url)}</span>${x.queued + x.running ? `<span class="n">${x.queued + x.running}</span>` : ''}</button>`).join('')}</div>` : '';
   const setNav = `<div class="subnav setnav">${SET_GROUPS().map(x => `<button class="nav sub ${App.view === 'settings' && !(App.setQ || '').trim() && setGroup() === x.id ? 'on' : ''}" data-go="settings/${x.id}">${ic(x.icon, 14)}<span class="ell">${x.title}</span></button>`).join('')}</div>`;
@@ -234,7 +240,7 @@ function renderSide() {
    <div class="fs11 muted ell" style="margin-top:6px" title="${esc(disk.dir)}">${esc(disk.dir)}</div></div>` : ''}
    ${cpuBox(st)}
    <div class="row gap8 fs12 t2" style="padding:6px 6px 0"><span class="dot ${tg.state === 'ok' ? 'g' : tg.state === 'error' ? 'r' : ''}"></span>${tgTxt}</div>
-   <div class="row gap8 fs12 t2" style="padding:2px 6px"><span class="row gap6">${ic('moon', 14)} ${T('Tmavý režim', 'Dark mode')}</span><span class="grow"></span><button class="toggle ${dark ? 'on' : ''}" id="darkt" aria-label="dark mode"></button></div>
+   <div class="row gap8 fs12 t2" style="padding:2px 6px"><span class="row gap6">${ic('moon', 14)} ${T('Tmavý režim', 'Dark mode')}</span><span class="grow"></span><button class="toggle ${dark ? 'on' : ''}" id="darkt" aria-label="${T('Tmavý režim', 'Dark mode')}"></button></div>
    <div class="row fs11 muted" style="padding:2px 6px;justify-content:space-between"><span>VidDown ${esc(st ? st.version : '')}</span>
    <span class="row gap4"><button class="btn ghost sm" style="height:22px;padding:0 6px" data-lang="cs">CS</button><button class="btn ghost sm" style="height:22px;padding:0 6px" data-lang="en">EN</button><button class="btn ghost sm" style="height:22px;padding:0 6px" id="srestart" title="${T('Restartovat aplikaci', 'Restart app')}">${ic('refresh', 12)}</button></span></div>
   </div>`;
@@ -258,7 +264,7 @@ function renderQueue() {
   $('#addf').onsubmit = async e => {
     e.preventDefault(); const v = $('#addurl').value.trim(); if (!v) return;
     const r = await act(() => api('/api/jobs', { method: 'POST', body: { urls: v } }));
-    if (r) { $('#addurl').value = ''; const dup = r.jobs.filter(j => !j.new).length; toast(dup ? T('Některé URL už ve frontě jsou', 'Some URLs are already queued') : T('Přidáno do fronty', 'Added to queue')); }
+    if (r) { $('#addurl').value = ''; const dup = r.jobs.filter(j => !j.new).length; toast(r.ignored ? T(`Přidáno ${r.jobs.length} adres, ${r.ignored} navíc se ignorovalo (limit ${r.jobs.length} najednou)`, `Added ${r.jobs.length} URLs, ${r.ignored} more were ignored (limit ${r.jobs.length} at once)`) : dup ? T('Některé URL už ve frontě jsou', 'Some URLs are already queued') : T('Přidáno do fronty', 'Added to queue')); }
   };
   $('#addurl').addEventListener('paste', () => setTimeout(() => { const v = $('#addurl').value; if (/\s/.test(v.trim())) $('#addf').requestSubmit(); }, 0));
   renderQueueDyn();
@@ -269,8 +275,10 @@ function statusLine(j) {
   if (j.status === 'new') return `<span class="muted">${T('Čeká na kontrolu URL', 'Waiting for URL check')}</span>`;
   if (j.status === 'probing') return `<span class="spin" style="width:11px;height:11px"></span> ${T('Kontroluji URL…', 'Checking URL…')}`;
   if (j.paused) return `<span class="badge b-warn">${ic('pause', 11)} ${T('Pozastaveno · přeskakuje se', 'Paused · skipped')}</span>`;
-  if (j.status === 'queued' && j.not_before && j.not_before > now)
-    return `<span class="err ell">${ic('refresh', 12)} ${T('Opakuji za', 'Retrying in')} ${fmtDur(j.not_before - now)} · ${esc(j.error || '')}</span>`;
+  const ps = j.sub_id ? subById(j.sub_id) : null;                          // videa pozastaveného odběru runner záměrně nespouští
+  if (ps && !ps.enabled && j.status === 'queued') return `<span class="badge b-warn" title="${T('Videa pozastaveného odběru se nestahují, dokud odběr znovu nezapnete.', 'Videos of a paused subscription are not downloaded until you enable it again.')}">${ic('pause', 11)} ${T('Odběr je pozastaven', 'Subscription is paused')}</span>`;
+  if (j.status === 'queued' && j.not_before && j.not_before > now)          // důvod čekání K2S (stage wait) není chyba: neutrální barva
+    return `<span class="${j.stage === 'wait' ? 't2' : 'err'} ell">${ic(j.stage === 'wait' ? 'clock' : 'refresh', 12)} ${T('Opakuji za', 'Retrying in')} ${fmtDur(j.not_before - now)} · ${esc(j.error || '')}</span>`;
   const parts = [j.channel, j.kind === 'video' ? null : null].filter(Boolean).map(esc);
   return `<span class="ell">${parts.join(' · ')}${parts.length ? ' · ' : ''}</span>${srcIcon(j.source)} ${srcName(j.source)}`;
 }
@@ -593,7 +601,8 @@ const subById = id => subList().find(s => s.id === id);
 const subKind = s => s.kind === 'playlist' ? 'Playlist' : s.kind === 'page' ? T('Stránka', 'Page') : T('Kanál', 'Channel');
 const sinceTxt = s => s.since ? T('od ', 'since ') + new Date(s.since + 'T00:00:00').toLocaleDateString(LANG === 'cs' ? 'cs-CZ' : 'en-GB') : T('všechna videa', 'all videos');
 function subThumb(s, size = 48) {
-  const img = s.thumb_url ? `<img src="${esc(s.thumb_url)}" referrerpolicy="no-referrer" loading="lazy" alt="" onerror="this.remove()">` : '';
+  // miniaturu stáhne server (/api/sub-thumb): prohlížeč nenačítá obrázky z cizích serverů
+  const img = s.thumb_url ? `<img src="/api/sub-thumb/${encodeURIComponent(s.id)}" loading="lazy" alt="" onerror="this.remove()">` : '';
   return `<div class="sth" style="width:${size}px;height:${size}px">${ic('rss', Math.round(size / 2.4))}${img}</div>`;
 }
 function subStatus(s) {
@@ -615,6 +624,7 @@ function subCard(s) {
    <div class="row gap12">${subThumb(s, 52)}<div class="grow" style="min-width:0"><div class="b6 fs15 ell" title="${esc(s.title || s.url)}">${esc(s.title || s.url)}</div><div class="fs12 t2 ell">${subKind(s)} · ${sinceTxt(s)}</div></div>${subStatus(s)}</div>
    <div class="fs12 t2 ell row gap6" title="${esc(s.folder)}">${ic('folder', 13)}<span class="ell">${esc(s.folder)}</span></div>
    <div class="row gap16 fs12 t2 wrap">${subCounts(s)}<span class="grow"></span><span>${T('kontrola', 'checked')}: ${s.last_check ? fmtDate(s.last_check) : '—'}</span></div>
+   ${!s.enabled && (s.pending || s.last_error) ? `<div class="fs12 row gap6" style="color:var(--warn)">${ic('pause', 12)} ${T('Odběr je pozastaven', 'Subscription is paused')}</div>` : ''}
    ${s.pending ? subPending(s) : ''}${s.last_error ? `<div class="mm err" style="white-space:normal">${ic('alert', 12)} ${esc(s.last_error)}</div>` : ''}</div>`;
 }
 function renderSubs() {
@@ -683,7 +693,7 @@ function renderSubNew() {
     <div class="col gap6"><span class="fs12 b6">${T('Stahovat videa', 'Download videos')}</span>${sinceControl('sa', since, true)}
      <span class="fs12 muted">${T('Starší videa se nestáhnou. Nová videa po tomto datu ano, i v budoucnu.', 'Older videos are not downloaded. New ones after this date are, also in the future.')}</span></div>
     ${intervalControl('sa', null)}
-    <div class="col gap6" id="satabs"><span class="fs12 b6">${T('Z kanálu YouTube stahovat', 'From a YouTube channel download')}</span>${tabsControl('sa', tabs)}</div>
+    <div class="col gap6" id="satabs"><span class="fs12 b6">${T('Z kanálu YouTube stahovat', 'From a YouTube channel download')}</span>${tabsControl('sa', tabs)}<label class="row gap8 fs12" id="saplrow" style="align-items:flex-start;margin-top:6px;display:none"><input type="checkbox" id="sapl" style="margin-top:2px"><span><b>${T('Třídit do podsložek podle playlistů', 'Sort into subfolders by playlist')}</b><br><span class="t2">${T('Video, které patří do veřejného playlistu kanálu, se uloží do podsložky s jeho názvem; patří-li do více, vyhraje nejstarší playlist. Ostatní videa zůstanou ve složce odběru. Při kontrole se navíc načtou playlisty kanálu (jen když přibyla nová videa, nejvýš jednou za 12 hodin).', 'A video that belongs to a public playlist of the channel is saved in a subfolder named after it; if it belongs to several, the oldest playlist wins. Other videos stay in the subscription folder. The check also loads the channel playlists (only when new videos appeared, at most once per 12 hours).')}</span></span></label></div>
     <div class="banner" id="saerr" style="display:none"></div>
     <div class="row gap8"><button class="btn primary lg" id="saok">${ic('plus', 14)} ${T('Přidat odběr', 'Add subscription')}</button><button class="btn lg" data-go="subs">${T('Zrušit', 'Cancel')}</button></div></div>`;
   bindSince('sa', since); bindTabs('sa', tabs);
@@ -697,6 +707,12 @@ function renderSubNew() {
     $('#sau').placeholder = mode === 'page' ? 'https://www.example.com/tv-show' : 'https://www.youtube.com/@kanal';
     $('#samodehint').textContent = mode === 'page' ? T('Web bez kanálu: seznam dílů s podstránkami, každý díl má vlastní stránku s videem.', 'A site without a channel: a list of episodes with sub-pages, each with its own video page.') : T('YouTube a další weby, které yt-dlp umí vypsat jako kanál nebo playlist.', 'YouTube and other sites yt-dlp can list as a channel or playlist.');
   });
+  /* třídění podle playlistů dává smysl jen u kanálu YouTube (ne u playlistu ani u Stránky s videi) */
+  const isYtChannel = u => /^(https?:\/\/)?([\w-]+\.)*youtube\.com\/(@[^/?#]+|channel\/|c\/|user\/)/i.test(u.trim());
+  const plShown = () => mode !== 'page' && isYtChannel($('#sau').value);
+  const syncPl = () => { const row = $('#saplrow'); if (row) row.style.display = plShown() ? '' : 'none'; };
+  $$('#samode button').forEach(b => b.addEventListener('click', syncPl));
+  $('#sau').addEventListener('input', syncPl);
   $('#sau').addEventListener('input', () => { if (det && det.for !== $('#sau').value.trim()) { det = null; $('#sapvbox').innerHTML = ''; } });   // jiná adresa = starý náhled (a jeho vzor) neplatí
   $('#sapv').onclick = async () => {
     const url = $('#sau').value.trim(), box = $('#sapvbox'); if (!url) return toast(T('Zadejte URL stránky.', 'Enter the page URL.'));
@@ -716,7 +732,7 @@ function renderSubNew() {
     const btn = $('#saok'); const url = $('#sau').value.trim();
     try {
       if (!url) throw new Error(T('Zadejte URL kanálu nebo playlistu.', 'Enter a channel or playlist URL.'));
-      const body = { url, folder: $('#saf').value.trim(), since: sinceValue(since), tabs: tabsValue(tabs), title: $('#sat').value.trim(), check_hours: $('#sachk').value };
+      const body = { url, folder: $('#saf').value.trim(), since: sinceValue(since), tabs: tabsValue(tabs), title: $('#sat').value.trim(), check_hours: $('#sachk').value, by_playlist: plShown() && $('#sapl').checked };
       if (mode === 'page') { body.kind = 'page'; if (det && det.for === url && $('#sare')) { body.item_regex = $('#sare').value.trim(); body.page_template = $('#sapt').value.trim(); } }
       btn.disabled = true; btn.innerHTML = `<span class="spin" style="width:13px;height:13px"></span> ${T('Kontroluji URL…', 'Checking URL…')}`;
       const r = await api('/api/subscriptions', { method: 'POST', body });
@@ -762,7 +778,8 @@ function updateSubHead() {
      <span class="row gap4" title="${esc(s.folder)}">${ic('folder', 12)} <span class="ell" style="max-width:340px">${esc(s.folder)}</span></span></div>
     <div class="row gap16 fs12 t2 wrap" style="margin-top:6px">${subCounts(s)}<span>${T('kontrola', 'checked')}: ${s.last_check ? fmtDate(s.last_check) : '—'}</span></div></div>
     <div class="row gap10"><button class="btn" data-sa="check" data-id="${s.id}">${ic('refresh', 13)} ${T('Zkontrolovat teď', 'Check now')}</button>
-     <label class="row gap8 fs12 t2" title="${T('Zapnout / pozastavit odběr', 'Enable / pause the subscription')}">${s.enabled ? T('Zapnuto', 'On') : T('Pozastaveno', 'Paused')}<button class="toggle ${s.enabled ? 'on' : ''}" data-sa="toggle" data-id="${s.id}" aria-label="enabled"></button></label></div></div>
+     <label class="row gap8 fs12 t2" title="${T('Zapnout / pozastavit odběr', 'Enable / pause the subscription')}">${s.enabled ? T('Zapnuto', 'On') : T('Pozastaveno', 'Paused')}<button class="toggle ${s.enabled ? 'on' : ''}" data-sa="toggle" data-id="${s.id}" aria-label="${T('Odběr zapnutý', 'Subscription enabled')}" ${App.subBusy && App.subBusy.has(s.id) ? 'disabled' : ''}></button></label></div></div>
+   ${!s.enabled ? `<div class="banner info">${ic('pause', 18)}<span class="grow">${T('Odběr je pozastaven: nová videa se nehledají a jeho videa ve frontě se nestahují, dokud ho znovu nezapnete.', 'The subscription is paused: no new videos are looked for and its videos in the queue are not downloaded until you enable it again.')}</span></div>` : ''}
    ${s.pending ? subPending(s) : ''}${s.last_error ? `<div class="banner">${ic('alert', 18)}<span class="grow">${T('Poslední kontrola selhala', 'The last check failed')}: ${esc(s.last_error)}</span></div>` : ''}`;
 }
 
@@ -776,7 +793,7 @@ function renderSubSettings(s) {
      <span class="fs12 muted">${T('Platí i pro videa, která už čekají ve frontě. Už stažené soubory se nepřesouvají.', 'Also applies to videos already waiting in the queue. Files already downloaded are not moved.')}</span></div>
     <div class="col gap6"><span class="fs12 b6">${T('Stahovat videa', 'Download videos')}</span>${sinceControl('ss', since, false)}</div>
     ${intervalControl('ss', s.check_hours)}
-    ${s.kind === 'channel' ? `<div class="col gap6"><span class="fs12 b6">${T('Z kanálu YouTube stahovat', 'From a YouTube channel download')}</span>${tabsControl('ss', tabs)}</div>` : ''}
+    ${s.kind === 'channel' ? `<div class="col gap6"><span class="fs12 b6">${T('Z kanálu YouTube stahovat', 'From a YouTube channel download')}</span>${tabsControl('ss', tabs)}<label class="row gap8 fs12" style="align-items:flex-start;margin-top:6px"><input type="checkbox" id="sspl" ${s.by_playlist ? 'checked' : ''} style="margin-top:2px"><span><b>${T('Třídit do podsložek podle playlistů', 'Sort into subfolders by playlist')}</b><br><span class="t2">${T('Video, které patří do veřejného playlistu kanálu, se uloží do podsložky s jeho názvem; patří-li do více, vyhraje nejstarší playlist. Ostatní videa zůstanou ve složce odběru. Při kontrole se navíc načtou playlisty kanálu (jen když přibyla nová videa, nejvýš jednou za 12 hodin).', 'A video that belongs to a public playlist of the channel is saved in a subfolder named after it; if it belongs to several, the oldest playlist wins. Other videos stay in the subscription folder. The check also loads the channel playlists (only when new videos appeared, at most once per 12 hours).')}</span></span></label></div>` : ''}
     <div class="row gap8"><button class="btn primary" id="ssok">${T('Uložit změny', 'Save changes')}</button></div></div>
    <div class="card col gap10" style="padding:20px;max-width:720px"><h3>${T('Smazat odběr', 'Delete subscription')}</h3>
     <p class="t2 fs12">${T('Odběr přestane stahovat nová videa a čekající videa se zruší. Stažené soubory na disku zůstanou.', 'The subscription stops downloading and queued videos are cancelled. Downloaded files stay on disk.')}</p>
@@ -786,7 +803,7 @@ function renderSubSettings(s) {
   $('#ssok').onclick = async () => {
     let body;
     try { body = { title: $('#ssn').value.trim(), folder: $('#ssf').value.trim(), since: sinceValue(since), check_hours: $('#sschk').value }; } catch (e) { return toast(e.message, true); }
-    if (s.kind === 'channel') body.tabs = tabsValue(tabs);
+    if (s.kind === 'channel') { body.tabs = tabsValue(tabs); body.by_playlist = $('#sspl').checked; }
     if (since.mode === 'all') body.since = 'all';
     const r = await act(() => api(`/api/subscriptions/${s.id}`, { method: 'PUT', body }), T('Uloženo', 'Saved'));
     if (r) { const cur = subById(s.id); if (cur) Object.assign(cur, r); updateSubHead(); }
@@ -813,7 +830,15 @@ async function subAction(b) {
     return act(() => api(`/api/subscriptions/${id}/reject`, { method: 'POST' }), T('Videa zahozena', 'Videos discarded'));
   }
   if (a === 'check') return act(() => api(`/api/subscriptions/${id}/check`, { method: 'POST' }), T('Kontrola spuštěna', 'Check started'));
-  if (a === 'toggle') { const s = subById(id); if (s) { s.enabled = s.enabled ? 0 : 1; updateSubHead(); } return act(() => api(`/api/subscriptions/${id}`, { method: 'PUT', body: { enabled: s ? !!s.enabled : true } })); }
+  if (a === 'toggle') {                                                     // přepínač je do odpovědi serveru zablokovaný; při chybě se vrátí původní stav
+    App.subBusy = App.subBusy || new Set(); if (App.subBusy.has(id)) return;
+    const s = subById(id), prev = s ? (s.enabled ? 1 : 0) : 0, want = prev ? 0 : 1;
+    App.subBusy.add(id); if (s) s.enabled = want; updateSubHead(); renderSide();
+    let r; try { r = await act(() => api(`/api/subscriptions/${id}`, { method: 'PUT', body: { enabled: !!want } })); } finally { App.subBusy.delete(id); }
+    const cur = subById(id); if (cur) cur.enabled = r ? want : prev;
+    updateSubHead(); renderSide(); if (App.view === 'sub' && App.subFilter) renderQueueDyn();
+    return r;
+  }
 }
 
 /* ------------------------------------------------------------ vytížení procesoru */
@@ -929,6 +954,7 @@ const PAGE_SIZES = [25, 50, 100, 200];
 function histLimit() { try { const v = +localStorage.getItem('vd_hist_limit'); return PAGE_SIZES.includes(v) ? v : 50; } catch (e) { return 50; } }
 async function renderHistory(host, sub = null) {
   const H = App.hist; H.limit = histLimit(); H.offset = 0;
+  H.forget = false;                                                         // každý nový pohled historie (jiný odběr, návrat odjinud) začíná bez mazání z archivu
   if ((H.sub || null) !== sub) { H.q = ''; H.status = ''; resetSel(); }
   H.sub = sub;
   (host || $('#main')).innerHTML = `<div class="row gap10 wrap">${sub ? '' : `<h1>${T('Historie', 'History')}</h1>`}<span class="t2" id="htot" style="margin-left:6px"></span><span class="grow"></span>
@@ -936,17 +962,29 @@ async function renderHistory(host, sub = null) {
    <span class="seg" id="hst">${[['', T('Vše', 'All')], ['done', T('Hotovo', 'Done')], ['failed', T('Chyby', 'Failed')], ['cancelled', T('Zrušeno', 'Cancelled')], ['skipped', T('Přeskočeno', 'Skipped')]].map(([v, l]) => `<button class="${H.status === v ? 'on' : ''}" data-v="${v}">${l}</button>`).join('')}</span>
    <select class="input sm" id="hdays" style="width:170px">${[[1, T('Posledních 24 h', 'Last 24 h')], [7, T('Posledních 7 dní', 'Last 7 days')], [30, T('Posledních 30 dní', 'Last 30 days')], [0, T('Vše', 'All time')]].map(([v, l]) => `<option value="${v}" ${H.days === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
    ${(sub || ((App.st && App.st.subs) || []).length) ? `<label class="row gap6 fs12" style="cursor:pointer" title="${sub ? T('Záznam zůstane jinak v celkové historii.', 'Otherwise the record stays in the global history.') : T('Záznamy z odběrů zůstanou jinak v historii příslušného odběru.', 'Otherwise records from subscriptions stay in that subscription\'s history.')}"><input type="checkbox" id="hboth" ${H.both ? 'checked' : ''}>${sub ? T('i z celkové historie', 'also from global history') : T('i z historie odběrů', 'also from subscription histories')}</label>` : ''}
+   <label class="row gap6 fs12" style="cursor:pointer" title="${T('Hotová a přeskočená videa se při mazání vyřadí z archivu stažených a záznamy se smažou úplně. Videa půjdou stáhnout znovu (odběr je znovu zařadí při další kontrole). Týká se videí stažených přes yt-dlp; soubory na disku zůstanou.', 'Done and skipped videos are removed from the download archive when deleted and the records are erased completely. The videos can be downloaded again (a subscription queues them again on its next check). Applies to yt-dlp downloads; files on disk stay.')}"><input type="checkbox" id="hforget" ${H.forget ? 'checked' : ''}>${T('Smazat i z archivu (stáhnout znovu)', 'Also from archive (download again)')}</label>
    <button class="btn sm" id="hclear">${ic('trash', 13)} ${T('Vymazat historii', 'Clear history')}</button></div>
    <div id="hbulk"></div>
    <div class="card" style="overflow:hidden" id="hlist"><div class="empty"><div class="spin" style="margin:auto"></div></div></div>
    <div class="row gap10 wrap" id="hpager"></div>`;
   const hqx = $('#hqx'), hqClear = () => { const el = $('#hq'); el.value = ''; hqx.style.display = 'none'; H.q = ''; H.offset = 0; resetSel(); loadHistory(); el.focus(); };
   hqx.onclick = hqClear; $('#hq').onkeydown = e => { if (e.key === 'Escape' && $('#hq').value) { e.preventDefault(); hqClear(); } };
-  let tmr; $('#hq').oninput = e => { hqx.style.display = e.target.value ? '' : 'none'; clearTimeout(tmr); tmr = setTimeout(() => { H.q = e.target.value; H.offset = 0; resetSel(); loadHistory(); }, 300); };
+  $('#hq').oninput = e => { hqx.style.display = e.target.value ? '' : 'none'; clearTimeout(App.histTmr); App.histTmr = setTimeout(() => { H.q = e.target.value; H.offset = 0; resetSel(); loadHistory(); }, 300); };
   $$('#hst button').forEach(b => b.onclick = () => { H.status = b.dataset.v; H.offset = 0; resetSel(); $$('#hst button').forEach(x => x.classList.toggle('on', x === b)); loadHistory(); });
   $('#hdays').onchange = e => { H.days = +e.target.value; H.offset = 0; resetSel(); loadHistory(); };
   const hb = $('#hboth'); if (hb) hb.onchange = e => { H.both = e.target.checked; };
-  $('#hclear').onclick = async () => { if (confirm(T('Smazat celou historii' + (H.sub ? ' tohoto odběru' : '') + '? Stažené soubory zůstanou na disku.', 'Delete all history' + (H.sub ? ' of this subscription' : '') + '? Downloaded files stay on disk.'))) { await act(() => api('/api/history', { method: 'DELETE', body: { filter: { sub: H.sub || 0 }, scope: H.both ? 'both' : 'here' } }), T('Historie smazána', 'History cleared')); H.offset = 0; loadHistory(); } };
+  $('#hforget').onchange = e => { H.forget = e.target.checked; const t = $('#bsarch'); if (t) t.checked = H.forget; syncClearLabel(); };
+  $('#hclear').onclick = async () => {
+    if (H.forget && await histSyncQ()) return;                              // rozepsané hledání (300ms prodleva): nejdřív načíst, co opravdu odpovídá
+    const f = !!H.forget, n = H.matched ?? 0;
+    const msg = f
+      ? T(`Odstranit ${n} zobrazených záznamů (podle hledání, stavu a období)${H.sub ? ' tohoto odběru' : ''} i z archivu stažených – videa půjdou stáhnout znovu a záznamy se smažou úplně. Stažené soubory zůstanou na disku.`,
+        `Delete the ${n} shown records (by search, status and period)${H.sub ? ' of this subscription' : ''} and remove them from the download archive too – the videos can be downloaded again and the records are erased completely. Downloaded files stay on disk.`)
+      : T(`Smazat celou historii${H.sub ? ' tohoto odběru' : ''}? Stažené soubory zůstanou na disku.`, `Delete the whole history${H.sub ? ' of this subscription' : ''}? Downloaded files stay on disk.`);
+    if (!confirm(msg)) return;
+    await act(() => api('/api/history', { method: 'DELETE', body: { filter: f ? { q: H.q, status: H.status, days: H.days, sub: H.sub || 0 } : { sub: H.sub || 0 }, forget_archive: f, scope: H.both ? 'both' : 'here' } }), T('Historie smazána', 'History cleared'));
+    H.offset = 0; loadHistory();
+  };
   loadHistory();
 }
 function pagerHtml(matched, offset, limit) {
@@ -960,6 +998,19 @@ function pagerHtml(matched, offset, limit) {
     <label class="row gap6 t2 fs12">${T('Na stránku', 'Per page')}<select class="input sm" id="hlimit" style="width:76px">${PAGE_SIZES.map(n => `<option ${n === limit ? 'selected' : ''}>${n}</option>`).join('')}</select></label>`;
 }
 function resetSel() { const H = App.hist; H.sel = new Set(); H.all = false; }
+/* popisek tlačítka #hclear podle přepínače mazání z archivu (#hforget i #bsarch) */
+function syncClearLabel() {
+  const H = App.hist, hc = $('#hclear'); if (!hc || !hc.lastChild) return;
+  hc.lastChild.textContent = ' ' + (H.forget ? `${T('Odstranit zobrazené', 'Delete shown')} (${H.matched ?? 0})` : T('Vymazat historii', 'Clear history'));
+}
+/* hledání se do H.q propisuje se zpožděním; před mazáním podle filtru se použije aktuální text pole (vrací true, když se seznam musel znovu načíst) */
+async function histSyncQ() {
+  const H = App.hist, el = $('#hq');
+  if (!el || el.value === H.q) return false;
+  clearTimeout(App.histTmr); H.q = el.value; H.offset = 0; resetSel(); await loadHistory();
+  toast(T('Seznam se podle hledání aktualizoval, zkontrolujte ho a akci zopakujte.', 'The list was updated for the search; check it and repeat the action.'));
+  return true;
+}
 function bulkBar(matched) {
   const H = App.hist, el = $('#hbulk'); if (!el) return;
   const n = H.all ? matched : H.sel.size;
@@ -977,8 +1028,9 @@ function bulkBar(matched) {
   };
   const b1 = $('#bsall'); if (b1) b1.onclick = () => { H.all = true; refresh(); };
   $('#bsnone').onclick = () => { resetSel(); refresh(); };
-  $('#bsarch').onchange = e => { H.forget = e.target.checked; };
+  $('#bsarch').onchange = e => { H.forget = e.target.checked; const t = $('#hforget'); if (t) t.checked = H.forget; syncClearLabel(); };
   $('#bsdel').onclick = async () => {
+    if (H.all && await histSyncQ()) return;
     const f = !!H.forget;
     if (!confirm(T(`Odstranit ${n} záznamů z historie${f ? ' a hotová videa i z archivu stažených (půjdou stáhnout znovu)' : ''}? Stažené soubory zůstanou na disku.`,
       `Delete ${n} records from history${f ? ' and remove done videos from the download archive (they can be downloaded again)' : ''}? Downloaded files stay on disk.`))) return;
@@ -990,8 +1042,10 @@ function bulkBar(matched) {
 async function loadHistory() {
   const H = App.hist, seq = App.histSeq = (App.histSeq || 0) + 1; if (!H.sel) resetSel();
   const r = await act(() => api(`/api/history?q=${encodeURIComponent(H.q)}&status=${H.status}&days=${H.days}&offset=${H.offset}&limit=${H.limit}&sub=${H.sub || 0}`)); if (!r || seq !== App.histSeq) return;
+  if (!$('#hlist') || !$('#htot')) return;                                  // mezitím odchod z Historie
   if (!r.items.length && r.matched && H.offset >= r.matched) { H.offset = Math.max(0, Math.floor((r.matched - 1) / H.limit) * H.limit); return loadHistory(); }
   H.items = r.items;
+  H.matched = r.matched; syncClearLabel();
   $('#htot').textContent = `${r.total_done} ${T('stažených videí', 'downloaded videos')} · ${fmtBytes(r.total_bytes)}`;
   const local = App.st && !App.st.docker && ['localhost', '127.0.0.1', '[::1]'].includes(location.hostname);
   const badge = { done: `<span class="badge b-ok">${ic('check', 11)} ${T('Hotovo', 'Done')}</span>`, failed: `<span class="badge b-err">${ic('alert', 11)} ${T('Chyba', 'Failed')}</span>`,
@@ -1037,7 +1091,10 @@ async function loadHistory() {
     if (a === 'play') return openPlayer(H.items.find(x => x.id === id), local);
     if (a === 'open') act(() => api(`/api/jobs/${id}/open`, { method: 'POST' }));
     if (a === 'retry') { const ok = await act(() => api(`/api/jobs/${id}/retry`, { method: 'POST' }), T('Přidáno znovu do fronty', 'Added to the queue again')); if (ok) loadHistory(); }
-    if (a === 'del') { await act(() => api('/api/history', { method: 'DELETE', body: { ids: [id], view: H.sub || 0, scope: H.both ? 'both' : 'here' } })); loadHistory(); }
+    if (a === 'del') {
+      if (H.forget && !confirm(T('Smazat záznam i z archivu stažených? Video půjde stáhnout znovu a záznam se smaže úplně. Soubor na disku zůstane.', 'Delete the record and remove it from the download archive? The video can be downloaded again and the record is erased completely. The file on disk stays.'))) return;
+      await act(() => api('/api/history', { method: 'DELETE', body: { ids: [id], view: H.sub || 0, forget_archive: !!H.forget, scope: H.both ? 'both' : 'here' } })); loadHistory();
+    }
   });
 }
 function openPlayer(h, local) {
@@ -1118,6 +1175,7 @@ const SECTIONS = () => [
     { k: 'k2s_use_account', type: 'toggle', label: ['Stahovat s účtem Keep2Share', 'Download with a Keep2Share account'], hint: ['Vypnuto (výchozí): anonymně, volné stahování, server nezná váš účet. Zapnuto: použije se přihlášení níže (vyšší limity a rychlost podle účtu), ale dotazy jdou pod vaším účtem.', 'Off (default): anonymous free download, the server does not know your account. On: the login below is used (higher limits and speed depending on the account), but requests are tied to your account.'] },
     { type: 'k2s' },
     { type: 'password' },
+    { type: 'apitoken', label: ['Klíč API jen pro čtení (MCP)', 'Read-only API key (MCP)'], hint: ['Klíč API (key) pro MCP server a skripty, které čtou stav aplikace', 'API key (klíč) for the MCP server and scripts that read the app state'] },
     { k: 'network_access', type: 'toggle', label: ['Přístup ze sítě', 'Network access'], hint: ['Vyžaduje heslo. Projeví se po restartu aplikace.', 'Requires a password. Applies after restart.'] },
     { k: 'port', type: 'number', min: 1024, max: 65535, w: 90, label: ['Port', 'Port'], hint: ['Projeví se po restartu', 'Applies after restart'] },
   ] },
@@ -1218,6 +1276,8 @@ function fieldHtml(f, S) {
     case 'schedule': return schedHtml();
     case 'schstatus': return `<div class="fld"><div class="lab"><div class="b5">${T('Stav', 'Status')}</div><div class="hint">${T('Místní čas serveru', 'Server local time')}</div></div><div id="schstat" class="col gap8" style="align-items:flex-end;text-align:right"></div></div>`;
     case 'appstatus': return `<div id="apbox"></div>`;
+    case 'apitoken': return `<div class="fld"><div class="lab"><div class="b5">${T('Klíč API jen pro čtení', 'Read-only API key')}</div><div class="hint">${S.api_token_set ? T('Vytvořen', 'Created') + ' ' + new Date(S.api_token_created * 1000).toLocaleString(LANG === 'cs' ? 'cs-CZ' : 'en-GB') + '. ' : ''}${T('Pro MCP server a skripty, které čtou stav aplikace. Neumí nic změnit ani stahovat soubory.', 'For the MCP server and scripts that read the app state. It cannot change anything or download files.')}</div></div>
+      <div class="row gap8"><a class="btn sm" href="/api/mcp/server" target="_blank" rel="noopener" title="${T('Popis, nástroje a použití jsou na začátku souboru', 'Description, tools and usage are at the top of the file')}">${T('Zobrazit MCP server', 'View MCP server')}</a><a class="btn sm" href="/api/mcp/server?download=1" download>${ic('download', 13)} ${T('Stáhnout', 'Download')}</a><button class="btn sm" id="atbtn">${S.api_token_set ? T('Vytvořit nový', 'Create new') : T('Vytvořit', 'Create')}</button>${S.api_token_set ? `<button class="btn sm danger" id="atrm">${T('Zrušit klíč', 'Revoke')}</button>` : ''}</div></div>`;
     case 'password': return `<div class="fld"><div class="lab"><div class="b5">${T('Heslo do GUI', 'GUI password')}</div><div class="hint">${S.has_password ? T('Nastaveno – GUI vyžaduje přihlášení', 'Set – the GUI requires sign-in') : T('Nenastaveno – GUI je přístupné bez hesla', 'Not set – the GUI opens without a password')}</div></div>
       <div class="row gap8">${S.has_password ? '<span class="mono t2">••••••••</span>' : ''}<button class="btn sm" id="pwbtn">${S.has_password ? T('Změnit', 'Change') : T('Nastavit', 'Set')}</button></div></div>`;
     case 'tgtoken': { const st = App.st ? App.st.telegram : {};
@@ -1281,7 +1341,6 @@ function renderSettings() {
    <div class="sgrid"><div class="scol">${secs.map(card).join('')}</div><div class="scol"></div></div>`;
   bindSettings($('#main'));
   balanceCols($('#main'));
-  if (!q && gid === 'net') { $('#main').insertAdjacentHTML('beforeend', '<div class="card sect" id="capArch" style="margin-top:16px"></div>'); if (window.capArchMount) window.capArchMount($('#capArch')); }
   const sq = $('#setq');
   const setQuery = v => { App.setQ = v; const keep = sq.selectionStart; renderSettings(); const n = $('#setq'); n.focus(); n.setSelectionRange(keep, keep); };
   sq.oninput = () => { clearTimeout(App.setQt); App.setQt = setTimeout(() => setQuery(sq.value), 200); };
@@ -1347,6 +1406,8 @@ function bindSettings(root, after) {
   const ap = $('#apbox', root); if (ap) loadAppStatus(ap);
   if ($('#schrules', root)) { bindSchedule(root); renderSchedStatus(); }
   const pw = $('#pwbtn', root); if (pw) pw.onclick = () => openPassword(rer);
+  const at = $('#atbtn', root); if (at) at.onclick = () => openApiToken(rer);
+  const ar = $('#atrm', root); if (ar) ar.onclick = async () => { if (!confirm(T('Zrušit klíč API? MCP server a skripty s ním přestanou fungovat.', 'Revoke the API key? The MCP server and scripts using it will stop working.'))) return; const r = await act(() => api('/api/settings/api-token', { method: 'DELETE' }), T('Klíč zrušen', 'Key revoked')); if (r) { App.settings = r; rer(); } };
   const tg = $('#tgbtn', root); if (tg) tg.onclick = () => openToken(rer);
   const tt = $('#tgtest', root); if (tt) tt.onclick = () => act(() => api('/api/telegram/test', { method: 'POST' }), T('Testovací zpráva odeslána', 'Test message sent'));
 }
@@ -2119,10 +2180,11 @@ function modal(html, cls = '') {
   wrap.innerHTML = `<div class="overlay"><div class="modal ${cls}" role="dialog" aria-modal="true">${html}</div></div>`;
   root.appendChild(wrap);
   const isTop = () => root.lastElementChild === wrap;
+  const noDismiss = () => { const md = $('.modal', wrap); return !!md && md.classList.contains('nodismiss'); };   // třídu lze přidat i dočasně (např. během požadavku)
   const focusables = () => $$('button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])', wrap).filter(x => !x.disabled && x.offsetParent !== null);
   const onKey = e => {
     if (!isTop()) return;
-    if (e.key === 'Escape' && !cls.includes('nodismiss')) close();
+    if (e.key === 'Escape' && !noDismiss()) close();
     else if (e.key === 'Tab') {
       const f = focusables(); if (!f.length) return;
       const first = f[0], last = f[f.length - 1];
@@ -2136,7 +2198,7 @@ function modal(html, cls = '') {
     try { if (prev && prev.focus && document.contains(prev)) prev.focus(); } catch (e) { /* fokus se nevrátí */ }
   };
   document.addEventListener('keydown', onKey);
-  $('.overlay', wrap).addEventListener('mousedown', e => { if (e.target.classList.contains('overlay') && !cls.includes('nodismiss') && isTop()) close(); });
+  $('.overlay', wrap).addEventListener('mousedown', e => { if (e.target.classList.contains('overlay') && !noDismiss() && isTop()) close(); });
   const f0 = focusables()[0]; if (f0) f0.focus();
   return { el: $('.modal', wrap), close };
 }
@@ -2165,6 +2227,35 @@ function openPassword(after) {
   $('#pws').onclick = async () => { if ($('#pw1').value !== $('#pw2').value) return toast(T('Hesla se neshodují', "Passwords don't match"), true);
     const r = await act(() => api('/api/settings/password', { method: 'POST', body: { password: $('#pw1').value } }), T('Heslo uloženo', 'Password saved')); if (r) { App.settings = r; m.close(); after && after(); } };
   const rm = $('#pwrm'); if (rm) rm.onclick = async () => { const r = await act(() => api('/api/settings/password', { method: 'POST', body: { password: '' } }), T('Heslo odstraněno', 'Password removed')); if (r) { App.settings = r; m.close(); after && after(); } };
+}
+function openApiToken(after) {
+  /* klíč se vytvoří až tlačítkem v okně (ne při otevření); během požadavku okno nejde zavřít */
+  const url = location.origin, had = !!(App.settings && App.settings.api_token_set);
+  const m = modal(`<div class="mh">${ic('lock', 18)}<h2>${T('Klíč API jen pro čtení', 'Read-only API key')}</h2></div><div class="mb col gap10">
+   <p class="t2">${had ? T('Nový klíč nahradí starý (starý přestane platit). ', 'A new key replaces the old one (the old one stops working). ') : ''}${T('Klíč se zobrazí jen jednou, uložte si ho. S ním MCP server čte stav aplikace (fronta, logy, odběry, nastavení bez hesel).', 'The key is shown only once, so save it. The MCP server uses it to read the app state (queue, logs, subscriptions, settings without secrets).')}</p>
+   <input class="input mono fs12" id="atkey" readonly placeholder="${T('Klíč se zobrazí po vytvoření', 'The key appears after it is created')}"><div class="t2 fs12">${T('Příklad registrace v Claude Code (soubor viddown_mcp_server.py stáhnete tlačítkem Stáhnout v nastavení, klíč vložte sami):', 'Example registration in Claude Code (get viddown_mcp_server.py with the Download button in the settings, paste the key yourself):')}</div>
+   <pre class="mono fs12" style="white-space:pre-wrap;margin:0;user-select:all">claude mcp add viddown --env VIDDOWN_URL=${esc(url)} --env VIDDOWN_TOKEN=${esc(T('<klíč>', '<key>'))} -- python3 ${esc(T('/cesta/k', '/path/to'))}/viddown_mcp_server.py</pre></div>
+   <div class="mf"><button class="btn" id="atcopy" disabled>${T('Kopírovat klíč', 'Copy key')}</button><button class="btn" id="atclose">${T('Zavřít', 'Close')}</button><button class="btn primary" id="atmake">${T('Vytvořit klíč', 'Create key')}</button></div>`);
+  const box = m.el, q = sel => $(sel, box);
+  let busy = false;
+  q('#atclose').onclick = () => { if (!busy) m.close(); };
+  q('#atmake').onclick = async () => {
+    if (busy) return;
+    if (had && !confirm(T('Vytvořit nový klíč? Starý klíč přestane platit a MCP server nebo skripty s ním přestanou fungovat.', 'Create a new key? The old key stops working and the MCP server or scripts using it will stop working.'))) return;
+    busy = true; box.classList.add('nodismiss');
+    const mk = q('#atmake'), cl = q('#atclose'); if (mk) mk.disabled = true; if (cl) cl.disabled = true;
+    const r = await act(() => api('/api/settings/api-token', { method: 'POST' }));
+    busy = false; box.classList.remove('nodismiss');
+    if (!document.contains(box)) { if (r) { App.settings = r; if (after) after(); } return; }
+    const mk2 = q('#atmake'), cl2 = q('#atclose'), key = q('#atkey'), cp = q('#atcopy');
+    if (cl2) cl2.disabled = false;
+    if (!r) { if (mk2) mk2.disabled = false; return; }
+    App.settings = r;
+    if (mk2) mk2.remove();
+    if (key) { key.value = r.token; key.select(); }
+    if (cp) { cp.disabled = false; cp.onclick = async () => { if (await copyText(r.token)) toast(T('Zkopírováno', 'Copied')); }; }
+    if (after) after();
+  };
 }
 function openToken(after) {
   const m = modal(`<div class="mh">${ic('send', 18)}<h2>${T('Token Telegram bota', 'Telegram bot token')}</h2></div><div class="mb col gap10">
@@ -2255,22 +2346,88 @@ function openWizard() {
   draw();
 }
 
+/* ------------------------------------------------------------ logy */
+const LOG_AGES = () => [[1, T('Poslední hodina', 'Last hour')], [6, T('Posledních 6 h', 'Last 6 h')], [24, T('Posledních 24 h', 'Last 24 h')], [72, T('Poslední 3 dny', 'Last 3 days')],
+  [168, T('Posledních 7 dní', 'Last 7 days')], [720, T('Posledních 30 dní', 'Last 30 days')], [0, T('Vše', 'All')]];
+const LOG_CLEAR = () => [[1, T('starší než 1 hodina', 'older than 1 hour')], [24, T('starší než 24 hodin', 'older than 24 hours')], [168, T('starší než 7 dní', 'older than 7 days')],
+  [720, T('starší než 30 dní', 'older than 30 days')], [0, T('všechny záznamy', 'all entries')]];
+const logQuery = () => { const f = App.logs; return `hours=${encodeURIComponent(f.hours)}&level=${encodeURIComponent(f.level)}&q=${encodeURIComponent(f.q)}`; };
+async function renderLogs() {
+  App.logs = App.logs || { hours: 24, level: '', q: '', live: true };
+  const f = App.logs;
+  $('#main').innerHTML = `<div class="row gap16 wrap"><div><h1>${T('Logy', 'Logs')}</h1><div class="t2" style="margin-top:3px">${T('Záznamy aplikace (chyby stahování, Keep2Share, Telegram, odběry…). Čas je podle hodin serveru.', 'Application records (download errors, Keep2Share, Telegram, subscriptions…). Time follows the server clock.')}</div></div><div class="grow"></div>
+    <label class="row gap6 fs12 t2"><input type="checkbox" id="lglive" ${f.live ? 'checked' : ''}> ${T('Průběžně obnovovat', 'Auto-refresh')}</label>
+    <button class="btn" id="lgref">${ic('refresh', 14)} ${T('Obnovit', 'Refresh')}</button>
+    <a class="btn" id="lgexp" href="#" download>${ic('download', 14)} ${T('Export do TXT', 'Export to TXT')}</a>
+    <button class="btn danger" id="lgclr">${ic('trash', 14)} ${T('Vymazat…', 'Delete…')}</button></div>
+   <div class="row gap10 wrap" style="margin-top:16px;align-items:center">
+    <select class="input" id="lgage" style="width:auto">${LOG_AGES().map(([v, l]) => `<option value="${v}" ${+f.hours === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    <select class="input" id="lglev" style="width:auto">${[['', T('Všechny úrovně', 'All levels')], ['INFO', 'INFO+'], ['WARNING', T('Varování a chyby', 'Warnings and errors')], ['ERROR', T('Jen chyby', 'Errors only')]].map(([v, l]) => `<option value="${v}" ${f.level === v ? 'selected' : ''}>${l}</option>`).join('')}</select>
+    <input class="input grow" id="lgq" placeholder="${T('Hledat v logu…', 'Search the log…')}" value="${esc(f.q)}" style="min-width:180px">
+    <span class="t2 fs12" id="lginfo"></span></div>
+   <div class="card" style="overflow:hidden;margin-top:12px"><div class="log mono" id="lgbox" style="max-height:calc(100vh - 290px);min-height:240px"></div></div>`;
+  const reload = () => loadLogs();
+  $('#lgage').onchange = e => { f.hours = +e.target.value; reload(); };
+  $('#lglev').onchange = e => { f.level = e.target.value; reload(); };
+  let tq = null; $('#lgq').oninput = e => { f.q = e.target.value; clearTimeout(tq); tq = setTimeout(reload, 300); };
+  $('#lgref').onclick = reload;
+  $('#lglive').onchange = e => { f.live = e.target.checked; };
+  $('#lgexp').onclick = () => { $('#lgexp').href = `/api/logs/export?${logQuery()}`; };
+  $('#lgclr').onclick = openClearLogs;
+  /* časovač se nastaví před prvním dotazem: přechod jinam ho zruší (render) a 401 také (renderLogin), takže po await se už nic nenastavuje */
+  clearInterval(App.timer);
+  App.timer = setInterval(() => { if (App.logs.live && App.view === 'logs' && !document.hidden && $('#lgbox')) loadLogs(false, true); }, 10000);
+  await loadLogs(true);
+}
+async function loadLogs(first = false, quiet = false) {
+  /* průběžné obnovení se nespustí, dokud běží předchozí dotaz; starší odpověď nepřepíše novější (pořadové číslo jako u historie) */
+  const f = App.logs; let r;
+  if (quiet && f.busy) return;
+  const seq = f.seq = (f.seq || 0) + 1; f.busy = true;
+  try { r = await api(`/api/logs?${logQuery()}&limit=2000`); } catch (e) { if (seq === f.seq) f.busy = false; if (!quiet && e.message !== 'auth') toast(e.message, true); return; }
+  if (seq !== f.seq) return;
+  f.busy = false;
+  const box = $('#lgbox'); if (App.view !== 'logs' || !box) return;
+  const atEnd = first || box.scrollHeight - box.scrollTop - box.clientHeight < 40;       // nové záznamy posouvají okno dolů jen když uživatel už byl dole
+  const cls = { WARNING: 'lwarn', ERROR: 'lerr', CRITICAL: 'lerr' };
+  const html = r.entries.length ? r.entries.map(e => {
+    const m = /^(\S+ \S+?),\d{3} (\w+) (.*)$/s.exec(e.text);
+    return m ? `<div><span class="lt">${esc(m[1])}</span> <span class="${cls[m[2]] || 'lc'}">${esc(m[2].padEnd(7))}</span> ${esc(m[3])}</div>` : `<div>${esc(e.text)}</div>`;
+  }).join('') : `<div class="t2">${T('V tomto období nejsou žádné záznamy.', 'No entries in this period.')}</div>`;
+  if (box._html !== html) { box.innerHTML = html; box._html = html; }    // beze změny se nepřekresluje (zůstane výběr textu)
+  const info = $('#lginfo'); if (info) info.textContent = `${T('Zobrazeno', 'Shown')} ${r.shown}${r.matched > r.shown ? ' ' + T('z', 'of') + ' ' + r.matched + ' (' + T('nejnovější', 'newest') + ')' : ''} · ${T('velikost logu', 'log size')} ${fmtBytes(r.size)}${r.oldest ? ' · ' + T('od', 'since') + ' ' + new Date(r.oldest * 1000).toLocaleString(LANG === 'cs' ? 'cs-CZ' : 'en-GB') : ''}`;
+  if (atEnd) box.scrollTop = box.scrollHeight;
+}
+function openClearLogs() {
+  const m = modal(`<div class="mh">${ic('trash', 18)}<h2>${T('Vymazat logy', 'Delete logs')}</h2></div><div class="mb col gap10">
+    <div class="t2 fs12">${T('Smažou se záznamy vybraného stáří z logu aplikace. Nelze to vrátit.', 'Entries of the chosen age are deleted from the application log. This cannot be undone.')}</div>
+    <select class="input" id="lgcage">${LOG_CLEAR().map(([v, l], i) => `<option value="${v}" ${i === 1 ? 'selected' : ''}>${l}</option>`).join('')}</select></div>
+   <div class="mf"><button class="btn" id="lgcc">${T('Zrušit', 'Cancel')}</button><button class="btn danger" id="lgco">${T('Vymazat', 'Delete')}</button></div>`);
+  $('#lgcc').onclick = () => m.close();
+  $('#lgco').onclick = async () => {
+    const r = await act(() => api('/api/logs/clear', { method: 'POST', body: { older_than_hours: +$('#lgcage').value } }));
+    if (r) { m.close(); toast(`${T('Smazáno záznamů', 'Entries deleted')}: ${r.removed}`); loadLogs(true); }
+  };
+}
+
 /* ------------------------------------------------------------ enginy */
 async function renderEngines() {
   $('#main').innerHTML = `<div class="row gap16 wrap"><div><h1>${T('Enginy', 'Engines')}</h1><div class="t2" style="margin-top:3px">${T('Každá aktualizace se otestuje. Když nová verze selže, zůstane předchozí funkční.', 'Every update is tested. If the new version fails, the previous working one stays.')}</div></div><div class="grow"></div>
    <span class="row gap8 t2 fs12" id="eauto"></span><button class="btn" id="echeck">${ic('refresh', 14)} ${T('Zkontrolovat aktualizace', 'Check for updates')}</button></div><div id="edyn" class="col gap16"><div class="empty"><div class="spin" style="margin:auto"></div></div></div>`;
   $('#echeck').onclick = () => act(() => api('/api/engines/check', { method: 'POST' }), T('Kontroluji aktualizace…', 'Checking for updates…'));
+  /* časovač před prvním dotazem: přechod jinam (render) i 401 (renderLogin) ho zruší a po await se už nenastavuje */
+  clearInterval(App.timer);
+  App.timer = setInterval(() => { if (!document.hidden) loadEngines(); }, 2500);
   await loadEngines();
-  App.timer = setInterval(loadEngines, 2500);
 }
 async function loadEngines() {
-  if (App.view !== 'engines') return;
+  if (App.view !== 'engines' || !$('#eauto')) return;
   let r; try { r = await api('/api/engines'); } catch (e) { return; }
   if (App.view !== 'engines' || !$('#eauto')) return;                       // mezitím jiná obrazovka (pomalá odpověď)
   App.engines = r;
   const oldLg = $('#edyn') && $('.log', $('#edyn'));
   const keepLog = oldLg ? { bottom: oldLg.scrollHeight - oldLg.scrollTop - oldLg.clientHeight < 30, top: oldLg.scrollTop } : null;
-  $('#eauto').innerHTML = `${T('Automatické aktualizace', 'Automatic updates')} <button class="toggle ${r.auto ? 'on' : ''}" id="eat"></button> ${T('každých', 'every')} ${r.hours} h`;
+  $('#eauto').innerHTML = `${T('Automatické aktualizace', 'Automatic updates')} <button class="toggle ${r.auto ? 'on' : ''}" id="eat" aria-label="${T('Automatické aktualizace enginů', 'Automatic engine updates')}"></button> ${T('každých', 'every')} ${r.hours} h`;
   $('#eat').onclick = () => saveSetting('engine_auto_update', !r.auto, loadEngines);
   const desc = { 'yt-dlp': T('YouTube a tisíce dalších webů', 'YouTube and thousands of sites'), deno: T('JavaScript runtime pro YouTube', 'JavaScript runtime for YouTube'), ffmpeg: T('Spojování a převod videa', 'Merging and converting video') };
   const card = e => {
@@ -2391,7 +2548,7 @@ function renderHelp() {
     ['naming', T('Pojmenování souborů', 'File naming'), T(`
       <p>Šablonu nastavíte v Nastavení › Pojmenování a složky. U kanálů se použije zvláštní šablona (výchozí <code>{kanál}_{název}</code>).</p>
       <table><tr><th>Token</th><th>Význam</th></tr><tr><td><code>{název}</code></td><td>název videa</td></tr><tr><td><code>{kanál}</code></td><td>kanál / autor</td></tr>
-      <tr><td><code>{playlist}</code></td><td>název playlistu</td></tr><tr><td><code>{datum}</code></td><td>datum zveřejnění (RRRR-MM-DD)</td></tr>
+      <tr><td><code>{playlist}</code></td><td>název playlistu</td></tr><tr><td><code>{datum}</code></td><td>datum zveřejnění videa (RRRR-MM-DD; u Keep2Share datum nahrání), ne datum stažení; když není známé, vypustí se i se závorkou</td></tr>
       <tr><td><code>{rozlišení}</code></td><td>např. 1080p</td></tr><tr><td><code>{id}</code></td><td>ID videa</td></tr><tr><td><code>{pořadí}</code></td><td>pořadí v playlistu (001)</td></tr></table>
       <p>Když soubor se stejným názvem už existuje, přidá se <code>(2)</code>, <code>(3)</code>… Nic se nepřepisuje. Miniatura dostane vždy stejný název jako video.</p>`, `
       <p>Set the template in Settings › Naming and folders. Channels use a separate template (default <code>{kanál}_{název}</code>). English tokens work too: <code>{title} {channel} {playlist} {date} {resolution} {id} {index}</code>.</p>

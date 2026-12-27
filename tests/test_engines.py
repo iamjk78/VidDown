@@ -1,5 +1,7 @@
 """Logika aktualizace s testem a návratem – na falešném enginu bez sítě."""
+import json
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -48,6 +50,24 @@ def install(m, v):
     return m.update("fake")
 
 
+def test_ytdlp_selftest_accepts_youtube_bot_check(data, monkeypatch):
+    from viddown import engines
+    s = Settings()
+    s.update({"selftest_url": "https://www.youtube.com/watch?v=jNQXAC9IVRw"})
+    m = EngineManager(data, s, DB(data / "t2.db"), notify=lambda key, **kw: None)
+    e = m.get("yt-dlp")
+    monkeypatch.setattr(e, "bin_path", lambda version=None: "/x/yt-dlp")
+    monkeypatch.setattr(m.get("deno"), "bin_path", lambda version=None: None)
+    monkeypatch.setattr(m.get("ffmpeg"), "bin_path", lambda version=None: None)
+    out = {"v": (0, "2026.12.12"), "j": (1, "ERROR: [youtube] abc: Sign in to confirm you’re not a bot. Use --cookies")}
+    monkeypatch.setattr(engines, "_run", lambda cmd, timeout=60, env=None: out["v"] if "--version" in cmd else out["j"])
+    ok, msg = e.test(None)
+    assert ok and "přihlášení" in msg
+    out["j"] = (1, "ERROR: [youtube] abc: Video unavailable")        # jiná chyba test dál zamítá
+    ok, msg = e.test(None)
+    assert not ok and "Video unavailable" in msg
+
+
 def test_update_switches_when_new_passes(mgr):
     assert install(mgr, "1.0")["status"] == "updated"
     r = install(mgr, "2.0")
@@ -85,3 +105,28 @@ def test_prune_and_manual_rollback(mgr):
     assert mgr.get("fake").current() == "2.0"
     with pytest.raises(ValueError):
         mgr.rollback("fake", "9.9")
+
+
+def test_ytdlp_selftest_uses_uploaded_cookies_like_real_downloads(data, monkeypatch):
+    from viddown import engines
+    s = Settings()
+    s.update({"selftest_url": "https://www.youtube.com/watch?v=jNQXAC9IVRw", "cookies_mode": "file"})
+    (data / "cookies.txt").write_text("# Netscape HTTP Cookie File\n")
+    m = EngineManager(data, s, DB(data / "t3.db"), notify=lambda key, **kw: None)
+    e = m.get("yt-dlp")
+    monkeypatch.setattr(e, "bin_path", lambda version=None: "/x/yt-dlp")
+    monkeypatch.setattr(m.get("deno"), "bin_path", lambda version=None: None)
+    monkeypatch.setattr(m.get("ffmpeg"), "bin_path", lambda version=None: None)
+    seen = {}
+
+    def fake_run(cmd, timeout=60, env=None):
+        if "--version" in cmd:
+            return 0, "2026.12.12"
+        i = cmd.index("--cookies")
+        seen["file"] = cmd[i + 1]
+        seen["content"] = open(cmd[i + 1]).read()
+        return 0, json.dumps({"id": "jNQXAC9IVRw"})
+    monkeypatch.setattr(engines, "_run", fake_run)
+    ok, _ = e.test(None)
+    assert ok and seen["content"].startswith("# Netscape") and seen["file"] != str(data / "cookies.txt")   # použila se kopie
+    assert not Path(seen["file"]).exists()                                                                   # a po testu se smazala

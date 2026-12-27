@@ -146,11 +146,17 @@ def cookie_applies(domain: str, host: str) -> bool:
     return bool(d) and (h == d or h.endswith("." + d))
 
 
-async def add_cookies(context, path: Path, host: str | None = None) -> int:
+def host_cookies(path: Path, host: str) -> list[dict]:
+    """Cookies z cookies.txt, které platí pro tento web."""
+    return [ck for ck in parse_netscape_cookies(path) if cookie_applies(ck["domain"], host)]
+
+
+async def add_cookies(context, path: Path | None, host: str | None = None, cookies: list[dict] | None = None) -> int:
     """Načte cookies.txt do prohlížeče po jedné; vadná položka nezahodí ostatní. S `host` se načtou jen cookies, které platí pro
-    tento web (ostatní přihlášení z cookies.txt do prohlížeče nepatří). Vrací počet načtených."""
+    tento web (ostatní přihlášení z cookies.txt do prohlížeče nepatří). Místo souboru lze předat už načtený seznam `cookies`.
+    Vrací počet načtených."""
     ok = bad = 0
-    for ck in parse_netscape_cookies(path):
+    for ck in (cookies if cookies is not None else parse_netscape_cookies(path)):
         if host is not None and not cookie_applies(ck["domain"], host):
             continue
         try:
@@ -224,36 +230,277 @@ def mask_urls(text: str) -> str:
     return re.sub(r"(https?://[^\s?#]+)[?#][^\s'\"]*", r"\1?…", text or "")
 
 
+_sandbox_broken = False          # Chromium se sandboxem v tomto prostředí nejde spustit (typicky Docker jako root / bez user namespaces)
+
+
+async def launch_chromium(pw, **kw):
+    """Spustí Chromium (Playwright) se sandboxem. Playwright ho jinak spouští s `--no-sandbox`; sandbox odděluje vykreslování cizích
+    stránek od zbytku systému. Když spuštění se sandboxem selže kvůli sandboxu (Chromium jako root, kontejner bez user
+    namespaces/seccomp profilu), zaloguje se varování a prohlížeč se spustí bez něj (a další spuštění to už nezkouší)."""
+    global _sandbox_broken
+    if not _sandbox_broken:
+        try:
+            return await pw.chromium.launch(chromium_sandbox=True, **kw)
+        except Exception as e:  # noqa: BLE001
+            if "sandbox" not in str(e).lower():
+                raise
+            _sandbox_broken = True
+            log.warning("Chromium nejde spustit se sandboxem (%s); spouštím ho bez sandboxu. V Dockeru sandbox vyžaduje "
+                        "neprivilegovaného uživatele a povolené user namespaces (seccomp profil).", (str(e).splitlines() or [""])[0][:200])
+    return await pw.chromium.launch(chromium_sandbox=False, **kw)
+
+
+def _host_of(url: str) -> str:
+    """Hostitel tak, jak se na něj připojuje prohlížeč (IDN jako punycode, malá písmena, IPv6 bez závorek)."""
+    try:
+        h = netsafe._connect_host(url)
+    except Exception:  # noqa: BLE001
+        h = None
+    if not h:
+        try:
+            h = urlparse(url).hostname or ""
+        except ValueError:
+            h = ""
+    return h.strip("[]").lower()
+
+
+_HOP_HEADERS = (b"connection:", b"keep-alive:", b"proxy-connection:", b"proxy-authorization:", b"proxy-authenticate:")
+
+
+async def _pipe(reader, writer) -> None:
+    try:
+        while True:
+            data = await reader.read(65536)
+            if not data:
+                break
+            writer.write(data)
+            await writer.drain()
+    except (ConnectionError, OSError, asyncio.IncompleteReadError):
+        pass
+    finally:
+        try:
+            writer.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class NetGuard:
+    """Prohlížeč smí jen na veřejné weby (ne do místní sítě, na metadata cloudu, `file:` apod.). Web, který uživatel zadal
+    (`start_host`), se nekontroluje; všechno ostatní ano.
+
+    Vrstvy:
+    1. `route` (Playwright): neveřejná nebo ne-http(s) adresa požadavku se zruší dřív, než ji prohlížeč pošle.
+    2. `route_web_socket`: WebSockety `route` nezachytí – spojení na neveřejnou adresu se zavře, jinak se předá serveru.
+    3. Filtrující proxy na 127.0.0.1 (`start()`, `proxy` pro `launch`): Playwright volá `route` jen pro PRVNÍ adresu řetězce
+       přesměrování (ověřeno: `fetch('/r')` s 302 na localhost doputoval na cíl bez volání handleru), takže skoky přesměrování
+       hlídá až proxy. Přes ni jde veškerý provoz prohlížeče (i smyčka 127.0.0.1 – Playwright přidává `<-loopback>`); proxy sama
+       přeloží jméno, ověří, že všechny adresy jsou veřejné, a připojí se na ověřenou adresu (žádné nové DNS mezi kontrolou
+       a spojením).
+
+    Známé limity: požadavky mimo prohlížeč (`context.request`) proxy nemusí hlídat – ty kontroluje `_get`. Kontrola v `route`
+    (vrstva 1 a 2) se dělá přes DNS předem a prohlížeč si jméno přeloží znovu sám, takže proti DNS rebindingu tam nechrání
+    (chrání až proxy, která se připojuje na ověřenou adresu). Web, který uživatel zadal, se nekontroluje vůbec – ani když
+    jeho jméno vede do místní sítě."""
+
+    def __init__(self, start_url: str | None):
+        self.start_host = _host_of(start_url) if start_url else None
+        self._cache: dict[str, bool] = {}
+        self._server = None
+        self._tasks: set[asyncio.Task] = set()
+        self._logged: set[str] = set()
+
+    def set_start(self, url: str) -> None:
+        self.start_host = _host_of(url)
+
+    def _blocked(self, host: str) -> None:
+        if host not in self._logged:
+            self._logged.add(host)
+            log.warning("sniffer: požadavek na neveřejnou adresu zablokován (%s)", host)
+
+    async def allowed(self, url: str) -> bool:
+        """Smí prohlížeč na tuto adresu (http/https/ws/wss)? Výsledek DNS kontroly se pamatuje po hostitelích."""
+        try:
+            scheme = urlparse(url).scheme.lower()
+        except ValueError:
+            return False
+        if scheme not in ("http", "https", "ws", "wss"):
+            return False
+        host = _host_of(url)
+        if not host:
+            return False
+        if host == self.start_host:
+            return True
+        ok = self._cache.get(host)
+        if ok is None:
+            check = url if scheme in ("http", "https") else ("http" + url[2:] if scheme == "ws" else "https" + url[3:])
+            ok = await asyncio.to_thread(netsafe.host_ok, check)
+            self._cache[host] = ok
+            if not ok:
+                self._blocked(host)
+        return ok
+
+    async def on_route(self, route) -> None:
+        u = route.request.url
+        if u.startswith(("data:", "blob:", "about:")):
+            await route.continue_()
+        elif await self.allowed(u) and u.startswith(("http://", "https://")):
+            await route.continue_()
+        else:
+            await route.abort()
+
+    async def on_websocket(self, ws) -> None:
+        if await self.allowed(ws.url):
+            ws.connect_to_server()
+        else:
+            await ws.close()
+
+    async def attach(self, context) -> None:
+        await context.route("**/*", self.on_route)
+        rws = getattr(context, "route_web_socket", None)                 # Playwright ≥ 1.48
+        if rws is not None:
+            await rws(lambda u: True, self.on_websocket)
+
+    # --- filtrující proxy -----------------------------------------------------------------------------------------------
+    @property
+    def proxy(self) -> dict | None:
+        if not self._server:
+            return None
+        return {"server": f"http://127.0.0.1:{self._server.sockets[0].getsockname()[1]}"}
+
+    async def start(self) -> None:
+        self._server = await asyncio.start_server(self._client, "127.0.0.1", 0)
+
+    async def close(self) -> None:
+        srv, self._server = self._server, None
+        if srv is not None:
+            srv.close()
+        for t in list(self._tasks):
+            t.cancel()
+        self._tasks.clear()
+
+    async def target(self, host: str, port: int) -> str | None:
+        """Adresa, na kterou se proxy pro `host` připojí, nebo None (neveřejný cíl)."""
+        h = host.strip("[]").lower()
+        if not h:
+            return None
+        if h == self.start_host:
+            return h
+        url = f"http://[{h}]:{port}/" if ":" in h else f"http://{h}:{port}/"
+        if not netsafe.literal_ok(url):
+            self._blocked(h)
+            return None
+        try:
+            return await asyncio.to_thread(netsafe._pin_address, h)       # ověří VŠECHNY adresy jména, vrátí jednu z nich
+        except Exception:  # noqa: BLE001
+            self._blocked(h)
+            return None
+
+    async def _client(self, reader, writer) -> None:
+        task = asyncio.current_task()
+        if task is not None:
+            self._tasks.add(task)
+        uw = None
+        try:
+            try:
+                head = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 30)
+            except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, ConnectionError, OSError):
+                return
+            first, _, rest = head.partition(b"\r\n")
+            parts = first.decode("latin-1").split(" ")
+            if len(parts) != 3:
+                return
+            method, tgt, ver = parts
+            if method.upper() == "CONNECT":
+                hp = urlparse("//" + tgt)
+                host, port = hp.hostname or "", hp.port or 443
+            else:
+                u = urlparse(tgt)
+                if u.scheme.lower() != "http" or not u.hostname:
+                    writer.write(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    return
+                host, port = u.hostname, u.port or 80
+                path = (u.path or "/") + (f"?{u.query}" if u.query else "")
+            ip = await self.target(host, port)
+            if ip is None:
+                writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            try:
+                ur, uw = await asyncio.wait_for(asyncio.open_connection(ip, port), 20)
+            except (OSError, asyncio.TimeoutError):
+                writer.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                return
+            if method.upper() == "CONNECT":
+                writer.write(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                await asyncio.gather(_pipe(reader, uw), _pipe(ur, writer))
+                return
+            # obyčejné HTTP: jeden požadavek na spojení (Connection: close), aby další požadavek na jiného hostitele
+            # nešel po už otevřeném spojení bez kontroly
+            hdrs = [l for l in rest.split(b"\r\n") if l and not l.lower().startswith(_HOP_HEADERS)]
+            uw.write(f"{method} {path} {ver}\r\n".encode("latin-1") + b"\r\n".join(hdrs + [b"Connection: close"]) + b"\r\n\r\n")
+            up = asyncio.create_task(_pipe(reader, uw))
+            try:
+                try:
+                    rhead = await ur.readuntil(b"\r\n\r\n")
+                    lines = rhead[:-4].split(b"\r\n")
+                    keep = [lines[0]] + [l for l in lines[1:] if not l.lower().startswith(_HOP_HEADERS)]
+                    writer.write(b"\r\n".join(keep + [b"Connection: close"]) + b"\r\n\r\n")
+                except asyncio.IncompleteReadError as e:
+                    writer.write(e.partial)
+                    return
+                except asyncio.LimitOverrunError:
+                    pass
+                await _pipe(ur, writer)
+            finally:
+                up.cancel()
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:  # noqa: BLE001
+            log.debug("sniffer proxy: %s", e)
+        finally:
+            for w in (writer, uw):
+                if w is not None:
+                    try:
+                        w.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+            if task is not None:
+                self._tasks.discard(task)
+
+
 class Renderer:
-    """Jeden headless Chromium pro vykreslení více stránek po sobě (`async with Renderer(ctx) as r: await r.render(url)`)."""
+    """Jeden headless Chromium pro vykreslení více stránek po sobě (`async with Renderer(ctx) as r: await r.render(url)`).
+    Web první vykreslené stránky je „web, který uživatel zadal“ (nekontroluje se); vše ostatní hlídá `NetGuard`.
+    Cookies se načítají jen pro web vykreslované stránky a podle `cookiepolicy`."""
 
     def __init__(self, ctx: Ctx):
         self.ctx = ctx
         self._pw = self._browser = self._context = None
-        self._ck_hosts: set[str] | None = None        # režim „cookies jen když je potřeba“: weby, jejichž cookies už jsou načtené
+        self._guard: NetGuard | None = None
+        self._ck_hosts: set[str] = set()                # weby, jejichž cookies už jsou v prohlížeči
 
     async def __aenter__(self):
         try:
             from playwright.async_api import async_playwright
         except ImportError as e:
             raise ResolveError(f"Playwright není nainstalován: {e}", "engine")
-        s = self.ctx.settings
-        self._pw = await async_playwright().start()
-        kw = {"headless": True}
+        self._guard = NetGuard(None)
+        await self._guard.start()
         try:
-            self._browser = await self._pw.chromium.launch(**kw)
+            self._pw = await async_playwright().start()
+        except BaseException:
+            await self._guard.close()
+            raise
+        try:
+            self._browser = await launch_chromium(self._pw, headless=True, proxy=self._guard.proxy)
         except BaseException as e:                                  # i zrušení (CancelledError): ovladač Playwright se zastaví
             await self._pw.stop()
+            await self._guard.close()
             if isinstance(e, Exception):
                 raise ResolveError(f"Chromium nelze spustit ({e}). Nainstalujte ho v Enginy.", "engine")
             raise
         try:
             self._context = await self._browser.new_context(user_agent=UA, viewport={"width": 1280, "height": 900}, locale="cs-CZ")
-            if self.ctx.cookies_file:
-                if cookiepolicy.needed_mode(self.ctx.settings) and self.ctx.no_cookies is None:
-                    self._ck_hosts = set()                                  # cookies se přidají až pro web, který je potřebuje
-                else:
-                    await add_cookies(self._context, self.ctx.cookies_file)
+            await self._guard.attach(self._context)
         except BaseException:                                       # `__aexit__` se po neúspěšném vstupu nevolá: prohlížeč i ovladač se zavřou tady
             await self.__aexit__(None, None, None)
             raise
@@ -264,19 +511,31 @@ class Renderer:
             if self._browser:
                 await self._browser.close()
         finally:
-            if self._pw:
-                await self._pw.stop()
+            try:
+                if self._pw:
+                    await self._pw.stop()
+            finally:
+                if self._guard:
+                    await self._guard.close()
+
+    def _cookies_wanted(self, url: str) -> bool:
+        if not self.ctx.cookies_file:                       # žádné cookies, nebo tento pokus výslovně bez nich
+            return False
+        if getattr(self.ctx, "no_cookies", None) is False:  # cookiepolicy už rozhodla „s cookies“
+            return True
+        return cookiepolicy.wanted(self.ctx, url)
 
     async def render(self, url: str, scrolls: int = 6) -> tuple[str, str]:
         """Načte stránku (včetně obsahu vykresleného JavaScriptem), postupně ji odroluje kvůli líně načítaným seznamům
         a vrátí (HTML, konečná adresa)."""
         from playwright.async_api import TimeoutError as PWTimeout
         timeout = float(self.ctx.settings.get("sniff_timeout", 40))
-        if self._ck_hosts is not None and self.ctx.cookies_file and cookiepolicy.wanted(self.ctx, url):
-            host = (urlparse(url).hostname or "").lower()
-            if host and host not in self._ck_hosts:
-                self._ck_hosts.add(host)
-                await add_cookies(self._context, self.ctx.cookies_file, host)
+        if self._guard is not None and self._guard.start_host is None:
+            self._guard.set_start(url)                      # další stránky (stránkování) na jiném webu už se kontrolují
+        host = (urlparse(url).hostname or "").lower()
+        if host and host not in self._ck_hosts and self._cookies_wanted(url):
+            self._ck_hosts.add(host)
+            await add_cookies(self._context, self.ctx.cookies_file, host)
         page = await self._context.new_page()
         try:
             try:
@@ -311,35 +570,16 @@ async def render_html(url: str, ctx: Ctx, scrolls: int = 6) -> tuple[str, str]:
         return await r.render(url, scrolls)
 
 
-async def guard_routes(context, start_url: str) -> None:
-    """Prohlížeč smí jen na veřejné weby (ne do místní sítě, na metadata cloudu, `file:` apod.). Web, který uživatel zadal, se nekontroluje;
-    přesměrování a podpožadavky na jiné adresy ano (stránka z internetu jinak může skenovat místní síť)."""
-    start_host = (urlparse(start_url).hostname or "").lower()
-    cache: dict[str, bool] = {start_host: True}
-
-    async def handler(route):
-        u = route.request.url
-        if u.startswith(("data:", "blob:", "about:")):
-            await route.continue_()
-            return
-        try:
-            host = (urlparse(u).hostname or "").lower()
-        except ValueError:
-            host = ""
-        if not u.startswith(("http://", "https://")) or not host:
-            await route.abort()
-            return
-        ok = cache.get(host)
-        if ok is None:
-            ok = await asyncio.to_thread(netsafe.host_ok, u)
-            cache[host] = ok
-            if not ok:
-                log.warning("sniffer: požadavek na neveřejnou adresu zablokován (%s)", host)
-        if ok:
-            await route.continue_()
-        else:
-            await route.abort()
-    await context.route("**/*", handler)
+async def guard_routes(context, start_url: str, guard: NetGuard | None = None) -> NetGuard:
+    """Zaregistruje v kontextu prohlížeče kontrolu požadavků a WebSocketů (vrstvy 1 a 2 `NetGuard`). Sama o sobě NEHLÍDÁ skoky
+    přesměrování (Playwright pro ně `route` nevolá) – ty hlídá proxy `NetGuard`, se kterou musí být prohlížeč spuštěný
+    (`launch_chromium(..., proxy=guard.proxy)`). Podrobnosti a známé limity viz `NetGuard`."""
+    if guard is None:
+        guard = NetGuard(start_url)
+    else:
+        guard.set_start(start_url)
+    await guard.attach(context)
+    return guard
 
 
 async def _get(context, u: str, referer: str):
@@ -366,19 +606,44 @@ MAX_PLAYLISTS = 12
 MAX_PLAYLIST_URIS = 20000
 
 
+PLAYLIST_MAX_BYTES = 5 * 1024 * 1024
+
+
+def _fetch_playlist(url: str, headers: dict, trusted: str) -> tuple[int, dict, bytes] | None:
+    """Stáhne playlist. Z webu, který uživatel zadal (`trusted`), i bez kontroly veřejnosti adresy (může to být jeho síť);
+    každý skok přesměrování na jiného hostitele se ověřuje přes `netsafe.fetch_limited`."""
+    import httpx
+    for _ in range(MAX_REDIRECTS + 1):
+        if not trusted or _host_of(url) != trusted:
+            return netsafe.fetch_limited(url, headers, PLAYLIST_MAX_BYTES, 30.0)
+        with httpx.Client(follow_redirects=False, timeout=30.0, headers=headers) as c, c.stream("GET", url) as r:
+            if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+                url = urljoin(url, r.headers["location"])
+                continue
+            body = bytearray()
+            for chunk in r.iter_bytes():
+                body += chunk
+                if len(body) > PLAYLIST_MAX_BYTES:
+                    return None
+            return r.status_code, {k.lower(): v for k, v in r.headers.items()}, bytes(body)
+    return None
+
+
 async def hls_hosts_ok(url: str, referer: str, depth: int = 0, headers: dict | None = None) -> bool:
-    """Ffmpeg sám stahuje segmenty a varianty z playlistu, takže se každá adresa v něm ověří předem (jen hostitelé jiní než
-    hostitel playlistu; ten se ověřil u kandidáta). Vnořené playlisty se procházejí do malé hloubky."""
+    """Ffmpeg sám stahuje segmenty, klíče a varianty z playlistu, takže se každá adresa v něm ověří předem – vždy, i když playlist
+    leží na stejném webu jako stránka (jeho obsah může mířit kamkoli). Bez kontroly je jen hostitel stránky, kterou uživatel
+    zadal (`referer`). Vnořené playlisty (varianty) se stáhnou a projdou stejně, do malé hloubky."""
     if depth > 2:
         return False
+    trusted = _host_of(referer)
     try:
-        res = await asyncio.to_thread(netsafe.fetch_limited, url, {"Referer": referer, "User-Agent": UA, **(headers or {})}, 5 * 1024 * 1024, 30.0)
+        res = await asyncio.to_thread(_fetch_playlist, url, {"Referer": referer, "User-Agent": UA, **(headers or {})}, trusted)
     except Exception:  # noqa: BLE001 - síťová chyba jen vyřadí tohoto kandidáta, ne celé stahování
         return False
     if res is None or res[0] >= 400:
         return False
     text = res[2].decode("utf-8", "replace")
-    own = (urlparse(url).hostname or "").lower()
+    own = trusted
     uris: list[str] = []
     for line in text.splitlines():
         line = line.strip()
@@ -396,13 +661,15 @@ async def hls_hosts_ok(url: str, referer: str, depth: int = 0, headers: dict | N
         absu = urljoin(url, u)
         if not absu.lower().startswith(("http://", "https://")):
             return False                                    # jiné schéma (file:, data:…) v playlistu nepatří do stahování
-        h = (urlparse(absu).hostname or "").lower()
-        if h and h != own:
+        h = _host_of(absu)
+        if not h:
+            return False
+        if h != own:
             hosts.add(h)
         if ".m3u8" in absu.lower().split("?")[0]:
             subs.append(absu)
-    for h in hosts:                                         # každý jiný hostitel se ověří jednou (DNS se nekupí)
-        if not await asyncio.to_thread(netsafe.host_ok, f"https://{h}/"):
+    for h in hosts:                                         # každý hostitel se ověří jednou (DNS se nekupí)
+        if not await asyncio.to_thread(netsafe.host_ok, f"https://[{h}]/" if ":" in h else f"https://{h}/"):
             return False
     if len(subs) > MAX_PLAYLISTS:
         return False
@@ -441,18 +708,28 @@ async def _sniff(url: str, ctx: Ctx) -> dict:
     timeout = float(s.get("sniff_timeout", 40))
     found: dict[str, dict] = {}
 
+    guard = NetGuard(url)
+    await guard.start()
+    try:
+        return await _sniff_with(url, ctx, guard, timeout, found, PWTimeout, async_playwright)
+    finally:
+        await guard.close()
+
+
+async def _sniff_with(url, ctx, guard: NetGuard, timeout, found, PWTimeout, async_playwright) -> dict:
     async with async_playwright() as p:
-        kw = {"headless": True}
         try:
-            browser = await p.chromium.launch(**kw)
+            browser = await launch_chromium(p, headless=True, proxy=guard.proxy)
         except Exception as e:  # noqa: BLE001
             raise ResolveError(f"Chromium nelze spustit ({e}). Nainstalujte ho v Enginy.", "engine")
         try:
+            cks = host_cookies(ctx.cookies_file, (urlparse(url).hostname or "").lower()) if ctx.cookies_file else []
+            # s cookies webu musí být TLS ověřené (jinak by přihlášení odešlo i přes podvržený certifikát)
             context = await browser.new_context(user_agent=UA, viewport={"width": 1280, "height": 720},
-                                                ignore_https_errors=True, locale="cs-CZ")
-            if ctx.cookies_file:
-                await add_cookies(context, ctx.cookies_file, urlparse(url).hostname or "")
-            await guard_routes(context, url)
+                                                ignore_https_errors=not cks, locale="cs-CZ")
+            if cks:
+                await add_cookies(context, None, cookies=cks)
+            await guard_routes(context, url, guard)
             await context.add_init_script(INIT_JS)
             page = await context.new_page()
 
@@ -658,14 +935,13 @@ async def download(sn: dict, ctx: Ctx, staging: Path, name: str, on_progress, ho
         if not await candidate_ok(cand["url"], sn["referer"]) or (cand.get("audio") and not await candidate_ok(cand["audio"], sn["referer"])):
             last_err = "adresa videa míří mimo veřejný internet"
             continue
-        ref_host = (urlparse(sn["referer"]).hostname or "").lower()
         playlists = [u for u in [cand["url"], cand.get("audio")] if u and (cand.get("kind") == "hls" or ".m3u8" in u.lower())]
-        # playlist na hostiteli, který uživatel zadal (stejný jako stránka), se nekontroluje: jeho obsah ffmpeg stahuje sám
+        # obsah playlistu (segmenty, klíče, varianty) ffmpeg stahuje sám: kontroluje se vždy, i na webu, který uživatel zadal
         unsafe = False
         for u in playlists:
             ck_u = _cookie_header(sn.get("cookies"), u)          # CDN může vyžadovat stejné cookies jako prohlížeč
             hdrs = {"Cookie": ck_u} if ck_u else None
-            if (urlparse(u).hostname or "").lower() != ref_host and not await hls_hosts_ok(u, sn["referer"], 0, hdrs):
+            if not await hls_hosts_ok(u, sn["referer"], 0, hdrs):
                 unsafe = True
                 break
         if unsafe:

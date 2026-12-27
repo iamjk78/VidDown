@@ -10,12 +10,20 @@ services:
     image: ghcr.io/iamjk78/viddown:latest
     container_name: viddown
     restart: unless-stopped
+    stop_grace_period: 60s     # při vypnutí počkat, až se rozpracovaná stahování vrátí do fronty (výchozích 10 s nestačí)
+    security_opt:
+      - no-new-privileges:true   # procesy v kontejneru nezískají další práva (setuid); přepnutí na PUID/PGID přes setpriv práva jen odebírá
+    # Volitelné zpřísnění pro pokročilé (neověřeno, může rozbít start – entrypoint potřebuje chown a změnu uživatele):
+    #   cap_drop: [ALL] + cap_add: [CHOWN, SETUID, SETGID, DAC_OVERRIDE], případně read_only: true s tmpfs pro /tmp.
     ports:
+      # Port je otevřený na všech rozhraních NAS (záměr: přístup z LAN). Proto musí být nastavené VIDDOWN_PASSWORD níže.
       - "8765:8765"          # aplikace: http://<adresa-NAS>:8765 (jen v domácí síti nebo přes VPN, nevystavovat do internetu)
     environment:
       TZ: Europe/Prague
       PUID: "1026"           # uživatel NAS, kterému budou patřit stažená videa (první vytvořený uživatel bývá 1026)
       PGID: "100"            # skupina „users“
+      # Heslo je povinné: port 8765 je výše otevřený do celé domácí sítě (záměr, kvůli přístupu z LAN).
+      # Ukázkové heslo ZMENTE-TOTO-HESLO aplikace odmítne (přihlášení nepůjde) – nahraďte ho vlastním.
       VIDDOWN_PASSWORD: "ZMENTE-TOTO-HESLO"
     volumes:
       - /volume1/docker/viddown/data:/data       # nastavení, databáze, enginy (složku vytvořte ve File Station)

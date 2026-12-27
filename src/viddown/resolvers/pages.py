@@ -16,7 +16,7 @@ import time
 from urllib.parse import parse_qsl, urlencode, urlparse
 
 from . import ResolveError, cookiepolicy
-from .sniffer import UA, add_cookies
+from .sniffer import UA, NetGuard, add_cookies, guard_routes, launch_chromium
 
 log = logging.getLogger("viddown.pages")
 
@@ -92,17 +92,26 @@ async def _open_story(url: str, ctx) -> dict:
     s = ctx.settings
     timeout = float(s.get("sniff_timeout", 40))
     media: dict[str, str] = {}   # celý soubor -> "audio" | "video"
+    guard = NetGuard(url)                       # prohlížeč nesmí z cizí stránky do místní sítě (i přes přesměrování a WebSockety)
+    await guard.start()
+    try:
+        return await _open_story_with(url, ctx, guard, timeout, media, PWTimeout, async_playwright)
+    finally:
+        await guard.close()
+
+
+async def _open_story_with(url, ctx, guard, timeout, media, PWTimeout, async_playwright) -> dict:
     async with async_playwright() as p:
-        kw = {"headless": True}
         try:
-            browser = await p.chromium.launch(**kw)
+            browser = await launch_chromium(p, headless=True, proxy=guard.proxy)
         except Exception as e:  # noqa: BLE001
             raise ResolveError(f"Chromium nelze spustit ({e}). Nainstalujte ho v Enginy.", "engine")
         try:
             context = await browser.new_context(user_agent=UA, viewport={"width": 1280, "height": 720}, locale="cs-CZ")
             cookies = []
-            if ctx.cookies_file:
-                await add_cookies(context, ctx.cookies_file)
+            if ctx.cookies_file:                    # jen cookies tohoto webu, ne všechna přihlášení z cookies.txt
+                await add_cookies(context, ctx.cookies_file, (urlparse(url).hostname or "").lower())
+            await guard_routes(context, url, guard)
             page = await context.new_page()
 
             def on_response(resp):

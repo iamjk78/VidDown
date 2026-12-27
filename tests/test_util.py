@@ -23,6 +23,15 @@ def test_render_template_tokens_and_separators():
     assert util.render_template("{playlist} - {název}", {"title": "X"}) == "X"
 
 
+def test_render_template_date_fallbacks():
+    assert util.render_template("{název} ({datum})", {"title": "X", "upload_date": "20261105"}) == "X (2026-11-05)"
+    assert util.render_template("{název} ({datum})", {"title": "X", "release_date": "20250102"}) == "X (2025-01-02)"
+    assert util.render_template("{název} ({datum})", {"title": "X", "timestamp": 1762300800}) == "X (2025-11-05)"
+    assert util.render_template("{název} ({datum})", {"title": "X", "k2s_date": "2026-11-19 10:48:20"}) == "X (2026-11-19)"
+    assert util.render_template("{název} ({datum})", {"title": "X", "upload_date": "20261105", "timestamp": 1}) == "X (2026-11-05)"
+    assert util.render_template("{název} ({datum})", {"title": "X", "timestamp": "vadné", "k2s_date": "nesmysl"}) == "X"
+
+
 def test_unique_target_pairs_video_and_thumbnail(tmp_path):
     (tmp_path / "Video.mp4").write_text("x")
     p = util.unique_target(tmp_path, "Video", ".mp4")

@@ -285,7 +285,10 @@ create index if not exists captcha_archive_created on captcha_archive(created_at
 """
 
 # Migrace 12–15 (OCR a archiv captch) zůstaly kvůli číslování a existujícím databázím; funkce byly odstraněny a tabulky
-# ocr_*, captcha_archive a sloupce catalog_items.ocr_* se už nepoužívají (nemažou se: návrat na starší verzi zůstává možný).
+# ocr_*, captcha_archive a sloupce catalog_items.ocr_* se už nepoužívají (nemažou se, ať se nemusí měnit číslování).
+# Pozor: každá migrace zvedá user_version a starší VidDown novější schéma odmítne (SchemaTooNew). Návrat na verzi
+# s nižším číslem poslední migrace (např. před migrací 16) proto jde jen s obnovou zálohy databáze pořízené před
+# přepnutím (`rollback --restore-db`, ve zkušební době automaticky) – data vzniklá od přepnutí se ztratí.
 MIGRATIONS: list[tuple[int, object]] = [
     (1, SCHEMA),   # základní schéma (VidDown 0.1.0)
     (2, SUBSCRIPTIONS_V2),   # odběry
@@ -302,12 +305,15 @@ MIGRATIONS: list[tuple[int, object]] = [
     (13, OCR_MENU_V13),        # menu OCR: fronta, historie, opravy, pravidla, profily variant
     (14, CAPTCHA_ARCHIVE_V14),  # archiv captch Keep2Share (obrázky, bez textu odpovědi)
     (15, "alter table ocr_jobs add column moved_at real"),  # kdy skener přesunul obrázek do Processed_picture (měření délky čtení)
+    (16, "alter table subscriptions add column by_playlist integer not null default 0"),   # odběr kanálu: videa do podsložek podle playlistů
 ]
 
-# Indexy mimo verzované migrace: „if not exists“ při každém startu. Nezvedají user_version, takže návrat na starší
-# VidDown (bez těchto indexů) nevyžaduje obnovu databáze ze zálohy.
+# Indexy mimo verzované migrace: „if not exists“ při každém startu. Nezvedají user_version, takže samy o sobě návrat
+# na starší VidDown neblokují (o nutnosti obnovy zálohy rozhoduje jen číslo schématu, viz MIGRATIONS výše).
 INDEXES = [
     "create index if not exists jobs_finished on jobs(finished_at)",          # statistiky „dnes“ v proudu událostí
+    # výběr úloh ke spuštění v runneru (stránkování podle pos jen přes čekající úlohy, bez dočasného B-stromu)
+    "create index if not exists jobs_queued_pos on jobs(pos) where status='queued'",
     # souhrn katalogu (počty podle zdroje a stavu) čte jen tento index, bez přístupu k tabulce
     "create index if not exists catalog_items_summary on catalog_items(source_id, state, detail_state, downloaded_before, rejected_before)",
 ]
@@ -567,8 +573,9 @@ class DB:
     def recover(self) -> None:
         """Po pádu nebo restartu vrátí rozběhnuté úlohy zpět do fronty."""
         with self.conn() as c:
-            c.execute("update jobs set status='queued', speed=null, eta=null where status='running'")
-            c.execute("update jobs set status='new' where status='probing'")
+            # fáze (stage) patří jen běžící úloze; vrácená do fronty ji nesmí nést dál (GUI by ukazovalo „čeká/captcha“)
+            c.execute("update jobs set status='queued', speed=null, eta=null, stage=null where status='running'")
+            c.execute("update jobs set status='new', stage=null where status='probing'")
 
     def _remove(self, c, where: str, args: list, view: int, scope: str) -> int:
         """Odstraní záznamy z historie. scope 'both' = smazat úplně; 'here' = skrýt jen v zobrazené historii
@@ -660,11 +667,19 @@ class DB:
         return out
 
     def purge_older(self, days: int) -> int:
-        if not days:
+        try:
+            days = float(days or 0)
+        except (TypeError, ValueError):
+            return 0
+        if not days > 0:                                   # 0, záporná i neplatná hodnota = nemazat (záporná by smazala vše)
             return 0
         with self.conn() as c:
-            return c.execute("delete from jobs where status in ('done','failed','cancelled','skipped') and coalesce(finished_at,updated_at)<?",
-                             (time.time() - days * 86400,)).rowcount
+            n = c.execute("delete from jobs where status in ('done','failed','cancelled','skipped') and coalesce(finished_at,updated_at)<?",
+                          (time.time() - days * 86400,)).rowcount
+            # příznak „souhrn playlistu už odeslán“ (summary_<id rodiče>) je zbytečný, když rodič už neexistuje
+            c.execute("delete from kv where key glob 'summary_[0-9]*' "
+                      "and not exists(select 1 from jobs where jobs.id=cast(substr(kv.key, 9) as integer))")
+            return n
 
     def stats_today(self) -> dict:
         start = time.mktime(time.localtime()[:3] + (0, 0, 0, 0, 0, -1))
@@ -716,6 +731,7 @@ class DB:
                 c.execute("delete from jobs where sub_id=? and status in ('done','failed','cancelled','skipped')", (sid,))
                 c.execute("update jobs set sub_id=null, hide_sub=0, hide_global=0 where sub_id=?", (sid,))   # ještě běžící úloha doběhne bez odběru
             c.execute("delete from subscriptions where id=?", (sid,))
+            c.execute("delete from kv where key=?", (f"sub_paused_jobs:{sid}",))   # seznam úloh pozastavených odběrem
             c.execute("commit")
 
     def sub_counts(self) -> dict[int, dict]:

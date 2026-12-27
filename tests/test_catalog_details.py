@@ -49,6 +49,9 @@ def info(monkeypatch):
             raise a
         return a
     monkeypatch.setattr(cd.ytdlp, "full_info", full_info)
+    # podrobnosti ověřují adresu i přes DNS (netsafe.host_ok): fiktivní domény testů se bez DNS posoudí jen podle zápisu
+    if getattr(cd.netsafe.host_ok, "__qualname__", "") == "host_ok":          # jiný soubor testů ji už mohl nahradit vlastní
+        monkeypatch.setattr(cd.netsafe, "host_ok", cd.netsafe.literal_ok)
     return SimpleNamespace(calls=calls, answers=answers, ctxs=ctxs, delay=delay, default=default)
 
 

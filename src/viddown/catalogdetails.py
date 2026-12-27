@@ -285,8 +285,9 @@ class DetailWorker:
     # --- zpracování jednoho videa -----------------------------------------------------------------
     async def process(self, item: dict) -> None:
         host = item.get("host") or ""
-        if not netsafe.literal_ok(item.get("url") or ""):                 # adresa z cizího seznamu nesmí mířit do místní sítě
-            self._finish(item, "failed", "adresa míří mimo veřejný internet")
+        # adresa z cizího seznamu nesmí mířit do místní sítě – ani jménem, které se přeloží na vnitřní adresu (DNS)
+        if not await asyncio.to_thread(netsafe.host_ok, item.get("url") or ""):
+            self._finish(item, "failed", "adresa míří mimo veřejný internet (nebo ji nejde přeložit)")
             return
         self.note_request(host)
         try:

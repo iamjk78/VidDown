@@ -144,7 +144,7 @@ button.chip{cursor:pointer}
 /* enginy */
 .egrid{display:grid;grid-template-columns:repeat(3,1fr);gap:16px;align-items:start}
 .log{padding:12px 16px;font-size:12px;line-height:20px;background:#0B0E14;color:#C9D1E0;max-height:360px;overflow:auto;white-space:pre-wrap;border-radius:0 0 12px 12px}
-.log .lt{color:#6B7385}.log .lc{color:#8B85FF}.lok{color:#47CD89;font-weight:700}.lerr{color:#F97066;font-weight:700}
+.log .lt{color:#6B7385}.log .lc{color:#8B85FF}.lok{color:#47CD89;font-weight:700}.lwarn{color:#F5B544;font-weight:700}.lerr{color:#F97066;font-weight:700}
 /* nápověda */
 .help{line-height:1.65;font-size:14px}
 .help h2{font-size:17px;margin:4px 0 10px}.help h3{margin:14px 0 6px}

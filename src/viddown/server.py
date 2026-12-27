@@ -10,7 +10,10 @@ import math
 import logging
 import os
 import re
+import shutil
 import subprocess
+import tempfile
+import uuid
 import sys
 import time
 from pathlib import Path
@@ -21,9 +24,9 @@ from starlette.background import BackgroundTask
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__, appupdate, autobackup, backup, catalog, catalogdetails, pagelist, schedule, subscriptions, thumbs, updater
+from . import __version__, appupdate, applogs, autobackup, diag, backup, catalog, catalogdetails, pagelist, schedule, subscriptions, thumbs, updater
 from .resolvers import cookiepolicy, k2s
-from .config import DEFAULTS, CHOICES, cookies_path
+from .config import DEFAULTS, CHOICES, cookies_path, placeholder_password, warn_placeholder_password
 from .probe import probe_url
 from .util import check_dir_writable, env_flag, extract_urls, host_key, in_docker, in_schedule, sanitize_filename
 
@@ -37,6 +40,142 @@ def _norm_path(p) -> Path:
 log = logging.getLogger("viddown.server")
 FS_TIMEOUT = 8.0                                  # nejdéle čeká souborový dotaz (NAS může viset)
 MAX_RESTORE_BYTES = 8 * 1024 ** 3                  # největší povolená nahraná záloha
+MAX_BODY_BYTES = 2 * 1024 ** 2                     # tělo ostatních měnících požadavků API (JSON)
+MULTIPART_SLACK = 64 * 1024                        # rezerva na hlavičky multipartu u nahrávaných souborů
+MAX_SETTINGS_BYTES = 1024 ** 2                     # soubor nastavení (import)
+MAX_COOKIES_BYTES = 5 * 1024 ** 2                  # cookies.txt
+MAX_URLS_PER_REQUEST = 5000                        # nejvíc adres z jednoho požadavku na přidání do fronty
+RESTORE_DISK_MARGIN = 256 * 1024 ** 2              # volné místo navíc, které musí po nahrání zálohy zůstat
+RESTORE_DISK_STEP = 64 * 1024 ** 2                 # u nahrávání bez Content-Length se volné místo ověřuje po každých 64 MB
+LOGIN_FAIL_DELAY = 1.0                             # zpoždění odpovědi na špatné heslo (s)
+LOGIN_WINDOW = 300                                 # okno pro počítání pokusů (s)
+LOGIN_MAX_PER_KEY = 5                              # pokusů za okno z jedné IPv4 / jedné sítě IPv6 /64
+LOGIN_GLOBAL_MAX = 100                             # neúspěšných pokusů za okno ze všech adres dohromady
+LOGIN_GLOBAL_LOCK = 60                             # po překročení globálního stropu se přihlášení na minutu odmítá všem
+
+
+def free_bytes(path) -> int | None:
+    """Volné místo ve složce (None, když ho nejde zjistit)."""
+    try:
+        return shutil.disk_usage(str(path)).free
+    except OSError:
+        return None
+
+
+def login_key(ip: str) -> str:
+    """Klíč pro omezení pokusů o přihlášení: IPv4 podle adresy, IPv6 podle sítě /64 (střídání adres v jedné síti nepomůže)."""
+    try:
+        a = ipaddress.ip_address((ip or "").split("%", 1)[0])
+    except ValueError:
+        return ip or "?"
+    if a.version == 6:
+        if a.ipv4_mapped:
+            return str(a.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{a}/64", strict=False))
+    return str(a)
+
+
+def urls_limited(text: str, cap: int = MAX_URLS_PER_REQUEST) -> tuple[list[str], int]:
+    """Adresy z textu (stejné jako `extract_urls`, bez duplicit) nejvýš `cap`; vrací i počet přebytečných (ignorovaných).
+    Text se nejdřív rozdělí na kousky podle znaků, které adresa obsahovat nemůže: v každém kousku je nejvýš jedna adresa,
+    takže zpracování je lineární (samotné `extract_urls` je na velkém vstupu kvadratické)."""
+    seen: set[str] = set()
+    out: list[str] = []
+    extra = 0
+    for piece in re.split(r"[\s<>\"'`]+", text or ""):
+        if "://" not in piece:
+            continue
+        for u in extract_urls(piece):
+            if u in seen:
+                continue
+            seen.add(u)
+            if len(out) < cap:
+                out.append(u)
+            else:
+                extra += 1
+    return out, extra
+
+
+async def _reply(send, status: int, detail: str) -> None:
+    body = json.dumps({"detail": detail}, ensure_ascii=False).encode()
+    await send({"type": "http.response.start", "status": status, "headers": [
+        (b"content-type", b"application/json"), (b"content-length", str(len(body)).encode()),
+        (b"cache-control", b"no-store"), (b"x-content-type-options", b"nosniff"), (b"connection", b"close")]})
+    await send({"type": "http.response.body", "body": body})
+
+
+class BodyLimit:
+    """Omezí velikost těla měnících požadavků API dřív, než ho Starlette načte nebo uloží (multipart do dočasného souboru).
+    Podle `Content-Length` odmítne hned (413); bez hlavičky (chunked) počítá přijaté bajty a po překročení čtení přeruší.
+    U obnovy zálohy navíc ověří volné místo v dočasné složce (nahraný soubor se tam uloží dvakrát)."""
+
+    def __init__(self, app, rule):
+        self.app = app
+        self.rule = rule                         # (method, path) -> (limit, msg, disk_dir | None) | None
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] != "http":
+            return await self.app(scope, receive, send)
+        rule = self.rule(scope["method"], scope["path"])
+        if rule is None:
+            return await self.app(scope, receive, send)
+        limit, msg, disk_dir = rule
+        length = None
+        for k, v in scope.get("headers") or ():
+            if k == b"content-length":
+                try:
+                    length = int(v)
+                except ValueError:
+                    return await _reply(send, 400, "Neplatná hlavička Content-Length.")
+                if length < 0:
+                    return await _reply(send, 400, "Neplatná hlavička Content-Length.")
+        if length is not None and length > limit:
+            return await _reply(send, 413, msg)
+        if disk_dir is not None and length:
+            free = free_bytes(disk_dir)
+            need = 2 * length + RESTORE_DISK_MARGIN
+            if free is not None and free < need:
+                return await _reply(send, 507, f"Nedostatek místa v dočasné složce pro nahrání zálohy "
+                                                f"(potřeba {need // 1024 ** 2} MB, volno {free // 1024 ** 2} MB).")
+        st = {"n": 0, "err": None, "started": False, "disk_at": RESTORE_DISK_STEP}
+
+        async def recv():
+            if st["err"]:
+                return {"type": "http.disconnect"}
+            m = await receive()
+            if m["type"] == "http.request":
+                st["n"] += len(m.get("body") or b"")
+                if st["n"] > limit:
+                    st["err"] = (413, msg)
+                    return {"type": "http.disconnect"}
+                if disk_dir is not None and length is None and st["n"] >= st["disk_at"]:
+                    st["disk_at"] = st["n"] + RESTORE_DISK_STEP
+                    free = free_bytes(disk_dir)
+                    if free is not None and free < st["n"] + RESTORE_DISK_MARGIN:
+                        st["err"] = (507, "Nedostatek místa v dočasné složce pro nahrání zálohy.")
+                        return {"type": "http.disconnect"}
+            return m
+
+        async def snd(m):
+            if st["err"]:                        # odpověď aplikace (např. 400 z přerušeného čtení) se nahradí chybou limitu
+                if m["type"] == "http.response.start" and not st["started"]:
+                    st["started"] = True
+                    await _reply(send, *st["err"])
+                return
+            if m["type"] == "http.response.start":
+                st["started"] = True
+            await send(m)
+
+        try:
+            await self.app(scope, recv, snd)
+        except Exception:
+            if st["err"] and not st["started"]:
+                st["started"] = True
+                await _reply(send, *st["err"])
+                return
+            raise
+        if st["err"] and not st["started"]:
+            await _reply(send, *st["err"])
 JOB_FIELDS = ("id", "url", "title", "status", "kind", "method", "parent_id", "pos", "paused", "source", "channel",
               "duration", "height", "size_est", "approx", "progress", "downloaded", "total", "speed", "eta", "filepath",
               "filesize", "error", "error_kind", "attempts", "not_before", "created_at", "finished_at", "thumb_url", "subdir",
@@ -64,8 +203,12 @@ def create_app(app_state) -> FastAPI:
     """app_state: objekt s atributy db, settings, secrets, engines, runner, bot, data."""
     S = app_state
     app = FastAPI(title="VidDown", version=__version__, docs_url=None, redoc_url=None)
-    fails: dict[str, list[float]] = {}
+    fails: dict[str, list[float]] = {}                                    # pokusy o přihlášení podle klíče (IPv4 / IPv6 /64)
+    gfails: list[float] = []                                              # neúspěšné pokusy ze všech adres (globální strop)
+    glock = {"until": 0.0}                                                # do kdy se přihlášení odmítá všem
     bg_tasks: set = set()                                                 # odkazy na úlohy na pozadí (jinak je může uklidit GC)
+    if placeholder_password(os.environ.get("VIDDOWN_PASSWORD")):          # ukázkové heslo z README/compose: přihlášení se odmítne
+        warn_placeholder_password()
 
     # ------------------------------------------------------------ přihlášení
     def token() -> str:
@@ -77,6 +220,23 @@ def create_app(app_state) -> FastAPI:
         if not S.secrets.has_password():
             return True
         return hmac.compare_digest(req.cookies.get("vd_session", ""), token())
+
+    READ_EXACT = {"/api/state", "/api/history", "/api/stats", "/api/subscriptions", "/api/engines", "/api/logs", "/api/settings",
+                  "/api/schedule", "/api/app", "/api/autobackup", "/api/cpu", "/api/catalog", "/api/diag/env", "/api/diag/archive"}
+    READ_PATTERN = re.compile(r"/api/(jobs/\d+/(log|children)|subscriptions/\d+|diag/(job|subscription)/\d+)")
+
+    def bearer_read(req: Request) -> bool:
+        """Klíč API jen pro čtení: smí jen GET na vybrané přehledy (stav, fronta, historie, logy, nastavení…), nikdy ne soubory,
+        zálohy, export nastavení ani žádnou změnu."""
+        if req.method != "GET":
+            return False
+        h = req.headers.get("authorization", "")
+        if h[:7].lower() != "bearer ":
+            return False
+        p = req.url.path
+        if p not in READ_EXACT and not READ_PATTERN.fullmatch(p):
+            return False
+        return S.secrets.check_api_token(h[7:].strip())
 
     extra_hosts = {h.strip().lower() for h in os.environ.get("VIDDOWN_ALLOWED_HOSTS", "").split(",") if h.strip()}
 
@@ -111,8 +271,20 @@ def create_app(app_state) -> FastAPI:
             return False
         return netloc == (req.headers.get("host") or "").lower()
 
+    SECURITY_HEADERS = {                     # GUI nejde vložit do cizího rámu (clickjacking); bez celé CSP: GUI má inline skripty a cizí obrázky
+        "X-Frame-Options": "DENY", "X-Content-Type-Options": "nosniff", "Referrer-Policy": "no-referrer",
+        "Content-Security-Policy": "frame-ancestors 'none'",
+    }
+
     @app.middleware("http")
     async def guard(req: Request, call_next):
+        resp = await _guard(req, call_next)
+        for k, v in SECURITY_HEADERS.items():
+            if k not in resp.headers:
+                resp.headers[k] = v
+        return resp
+
+    async def _guard(req: Request, call_next):
         p = req.url.path
         if not host_ok(req.headers.get("host", "")):
             return JSONResponse({"error": "host"}, status_code=400)
@@ -121,7 +293,7 @@ def create_app(app_state) -> FastAPI:
         if p.startswith("/api/") and req.headers.get("sec-fetch-site", "").lower() == "cross-site":     # ani čtení z cizího webu (obrázek, odkaz, fetch)
             return JSONResponse({"error": "cross-origin"}, status_code=403)
         open_paths = ("/api/session", "/api/login")
-        if p.startswith("/api/") and p not in open_paths and not authed(req):
+        if p.startswith("/api/") and p not in open_paths and not authed(req) and not bearer_read(req):
             return JSONResponse({"error": "auth"}, status_code=401)
         resp = await call_next(req)
         if p.startswith("/api/"):
@@ -145,21 +317,35 @@ def create_app(app_state) -> FastAPI:
 
     @app.post("/api/login")
     async def login(req: Request):
-        ip = req.client.host if req.client else "?"
+        ip = login_key(req.client.host if req.client else "?")           # IPv4 podle adresy, IPv6 podle sítě /64
         now = time.time()
+        if now < glock["until"]:                                        # globální strop překročen: chvíli se nepřihlásí nikdo
+            raise HTTPException(429, "too many attempts, wait 1 minute", headers={"Retry-After": str(int(glock["until"] - now) + 1)})
         if len(fails) > 1000:                                           # slovník neomezeně neroste
-            for k in [k for k, v in fails.items() if not v or now - max(v) >= 300]:
+            for k in [k for k, v in fails.items() if not v or now - max(v) >= LOGIN_WINDOW]:
                 fails.pop(k, None)
-        recent = [t for t in fails.get(ip, []) if now - t < 300]
-        if len(recent) >= 5:
+        recent = [t for t in fails.get(ip, []) if now - t < LOGIN_WINDOW]
+        if len(recent) >= LOGIN_MAX_PER_KEY:
             raise HTTPException(429, "too many attempts, wait 5 minutes")
+        gfails[:] = [t for t in gfails if now - t < LOGIN_WINDOW]
+        if len(gfails) >= LOGIN_GLOBAL_MAX:
+            glock["until"] = now + LOGIN_GLOBAL_LOCK
+            gfails.clear()
+            log.warning("přihlášení: přes %d neúspěšných pokusů za %d s, na %d s se odmítá všem",
+                        LOGIN_GLOBAL_MAX, LOGIN_WINDOW, LOGIN_GLOBAL_LOCK)
+            raise HTTPException(429, "too many attempts, wait 1 minute", headers={"Retry-After": str(LOGIN_GLOBAL_LOCK)})
         fails[ip] = recent + [now]                                      # pokus se zapíše hned (před čekáním), souběžné požadavky ho nepřepíšou
+        gfails.append(now)
         body = await req.json()
         # PBKDF2 je pomalé: počítá se mimo smyčku událostí, ať záplava pokusů nezamrzne GUI ani Telegram
         if not await asyncio.to_thread(S.secrets.check_password, str(body.get("password", ""))):
-            await asyncio.sleep(1)
+            await asyncio.sleep(LOGIN_FAIL_DELAY)
             raise HTTPException(401, "wrong password")
         fails.pop(ip, None)
+        try:
+            gfails.remove(now)                                          # úspěšný pokus se do globálního stropu nepočítá
+        except ValueError:
+            pass
         r = JSONResponse({"ok": True})
         r.set_cookie("vd_session", token(), httponly=True, samesite="strict", max_age=60 * 60 * 24 * 30)
         return r
@@ -219,14 +405,25 @@ def create_app(app_state) -> FastAPI:
     async def get_state():
         return await asyncio.to_thread(state)
 
-    snap: dict = {"t": 0.0, "v": None}               # stav počítá jednou za ~1 s pro všechny otevřené proudy (ne pro každého klienta zvlášť)
+    snap: dict = {"t": 0.0, "v": None, "payload": "", "hash": ""}   # stav počítá jednou za ~1 s pro všechny otevřené proudy (ne pro každého klienta zvlášť)
     snap_lock = asyncio.Lock()                       # souběžní klienti čekají na jeden výpočet, nepočítají stav každý zvlášť
 
-    async def shared_state() -> dict:
+    def _snapshot() -> tuple[dict, str, str]:
+        """Stav + jeho JSON a otisk – jednou za snímek a mimo smyčku událostí (fronta s tisíci položkami má přes 1 MB)."""
+        st = state()
+        payload = json.dumps(st, ensure_ascii=False, default=str)
+        return st, payload, hashlib.md5(payload.encode()).hexdigest()
+
+    async def shared_snapshot() -> tuple[str, str]:
         async with snap_lock:
             if snap["v"] is None or time.monotonic() - snap["t"] >= 0.9:
-                snap.update(t=time.monotonic(), v=await asyncio.to_thread(state))
-            return snap["v"]
+                st, payload, h = await asyncio.to_thread(_snapshot)
+                snap.update(t=time.monotonic(), v=st, payload=payload, hash=h)
+            return snap["payload"], snap["hash"]
+
+    async def shared_state() -> dict:
+        await shared_snapshot()
+        return snap["v"]
 
     @app.get("/api/events")
     async def events(req: Request):
@@ -235,9 +432,7 @@ def create_app(app_state) -> FastAPI:
             while not getattr(S, "stopping", False) and not await req.is_disconnected():
                 if not authed(req):                                      # odhlášení nebo změna hesla ukončí i už otevřený proud
                     return
-                st = await shared_state()
-                payload = json.dumps(st, ensure_ascii=False, default=str)
-                h = hashlib.md5(payload.encode()).hexdigest()
+                payload, h = await shared_snapshot()
                 if h != last:
                     last = h
                     yield f"data: {payload}\n\n"
@@ -251,14 +446,23 @@ def create_app(app_state) -> FastAPI:
     async def add_jobs(req: Request):
         body = await req.json()
         raw = body.get("urls") or body.get("url") or ""
-        urls = extract_urls(raw if isinstance(raw, str) else "\n".join(raw))
+        if not isinstance(raw, str):
+            if not isinstance(raw, list) or len(raw) > 4 * MAX_URLS_PER_REQUEST:
+                raise HTTPException(400, f"Najednou lze přidat nejvýš {MAX_URLS_PER_REQUEST} adres.")
+            raw = "\n".join(str(x) for x in raw)
+        urls, ignored = urls_limited(raw)                                   # lineárně a nejvýš MAX_URLS_PER_REQUEST adres
         if not urls:
             raise HTTPException(400, "no url")
         out = []
         for u in urls:
             jid, new = S.runner.add(u, source="gui", auto_confirm=bool(body.get("confirm")))
             out.append({"id": jid, "url": u, "new": new})
-        return {"jobs": out}
+        res: dict = {"jobs": out}
+        if ignored:
+            res["ignored"] = ignored
+            res["message"] = (f"Přidáno prvních {MAX_URLS_PER_REQUEST} adres, zbylých {ignored} se ignorovalo "
+                              f"(najednou lze přidat nejvýš {MAX_URLS_PER_REQUEST}).")
+        return res
 
     def _job(jid: int) -> dict:
         j = S.db.get(jid)
@@ -407,7 +611,7 @@ def create_app(app_state) -> FastAPI:
     # ------------------------------------------------------------ odběry
     def sub_out(s: dict, counts: dict) -> dict:
         d = {k: s[k] for k in ("id", "url", "kind", "title", "thumb_url", "folder", "since", "enabled", "last_check",
-                               "last_error", "created_at", "check_hours")}
+                               "last_error", "created_at", "check_hours", "by_playlist")}
         d["tabs"] = json.loads(s["tabs"]) if s["tabs"] else None
         d["config"] = json.loads(s["config"]) if s.get("config") else None
         d["pending"] = len(json.loads(s["pending"])) if s["pending"] else 0
@@ -450,7 +654,7 @@ def create_app(app_state) -> FastAPI:
     async def subs_preview_page(req: Request):
         """Náhled odběru ze stránky: co by se našlo (díly s daty, vzor odkazů, stránkování)."""
         body = await req.json()
-        urls = extract_urls(str(body.get("url") or ""))
+        urls, _ = urls_limited(str(body.get("url") or ""), 1)
         if not urls:
             raise HTTPException(400, "Zadejte platnou URL stránky se seznamem videí.")
         try:
@@ -463,7 +667,7 @@ def create_app(app_state) -> FastAPI:
     @app.post("/api/subscriptions")
     async def subs_add(req: Request):
         body = await req.json()
-        urls = extract_urls(str(body.get("url") or ""))
+        urls, _ = urls_limited(str(body.get("url") or ""), 1)
         if not urls:
             raise HTTPException(400, "Zadejte platnou URL kanálu nebo playlistu.")
         url = urls[0]
@@ -512,7 +716,8 @@ def create_app(app_state) -> FastAPI:
         folder = str(body.get("folder") or "").strip() or str(Path(S.settings.get("download_dir")) / sanitize_filename(res["title"] or "odběr"))
         folder = await check_folder(folder)
         sid = S.db.sub_add(url, folder, kind=res["type"], title=res.get("title"), thumb_url=res.get("thumb_url"),
-                           since=since, tabs=tabs, check_hours=parse_hours(body.get("check_hours")))
+                           since=since, tabs=tabs, check_hours=parse_hours(body.get("check_hours")),
+                           by_playlist=1 if body.get("by_playlist") and res["type"] == "channel" else 0)
         return sub_out(S.db.sub_get(sid), S.db.sub_counts())
 
     def need_sub(sid: int) -> dict:
@@ -520,6 +725,57 @@ def create_app(app_state) -> FastAPI:
         if not s:
             raise HTTPException(404, "Odběr neexistuje.")
         return s
+
+    sub_thumb_miss: dict[int, float] = {}                              # nepodařená miniatura odběru: znovu až za 10 minut
+
+    def sub_thumb_path(sid: int) -> Path:
+        return thumbs.cache_dir(S.data) / f"sub-{int(sid)}.jpg"        # cache_dir složku vytvoří
+
+    def _sub_thumb_fetch(sid: int, url: str) -> Path | None:
+        """Stáhne miniaturu odběru serverem (netsafe: jen veřejné adresy, limit velikosti a času) a ověří, že je to obrázek."""
+        dest = sub_thumb_path(sid)
+        if dest.is_file() and dest.stat().st_size > 0:
+            return dest
+        tmp = dest.with_name(f"{dest.name}.{uuid.uuid4().hex[:8]}.part")
+        try:
+            if thumbs.fetch(url, tmp) and catalogdetails.looks_like_image(tmp):
+                os.replace(tmp, dest)
+                return dest
+            return None
+        finally:
+            tmp.unlink(missing_ok=True)
+
+    @app.get("/api/sub-thumb/{sid}")
+    async def sub_thumb(sid: int):
+        """Miniatura odběru přes server: prohlížeč nenačítá obrázky z cizích serverů (neprozradí IP ani nic v LAN)."""
+        s = need_sub(sid)
+        now = time.time()
+        p = sub_thumb_path(sid)
+        if not (p.is_file() and p.stat().st_size > 0):
+            url = str(s.get("thumb_url") or "")
+            if not url.lower().startswith(("http://", "https://")) or now - sub_thumb_miss.get(sid, 0) < 600:
+                raise HTTPException(404, headers={"Cache-Control": "max-age=600"})
+            got = await asyncio.to_thread(_sub_thumb_fetch, sid, url)
+            if not got:
+                if len(sub_thumb_miss) > 5000:
+                    sub_thumb_miss.clear()
+                sub_thumb_miss[sid] = now
+                raise HTTPException(404, headers={"Cache-Control": "max-age=600"})
+            p = got
+        sub_thumb_miss.pop(sid, None)
+
+        def sniff() -> bytes:
+            with open(p, "rb") as f:
+                return f.read(16)
+        head = await asyncio.to_thread(sniff)
+        mt = "image/jpeg"
+        if head[:4] == b"\x89PNG":
+            mt = "image/png"
+        elif head[8:12] == b"WEBP":
+            mt = "image/webp"
+        elif head[:3] == b"GIF":
+            mt = "image/gif"
+        return FileResponse(p, media_type=mt, headers={"Cache-Control": "private, max-age=86400"})
 
     @app.get("/api/subscriptions/{sid}")
     async def subs_get(sid: int):
@@ -545,12 +801,50 @@ def create_app(app_state) -> FastAPI:
             ch["check_hours"] = parse_hours(body["check_hours"])
         if "tabs" in body:
             ch["tabs"] = parse_tabs(body["tabs"])
+        if "by_playlist" in body:
+            ch["by_playlist"] = 1 if body["by_playlist"] and need_sub(sid)["kind"] == "channel" else 0
         if "title" in body and str(body["title"]).strip():
             ch["title"] = str(body["title"]).strip()
-        S.db.sub_update(sid, **ch)
-        if "folder" in ch:   # už zařazená videa odběru se uloží do nové složky
-            S.db.update_where("sub_id=? and status in ('new','probing','confirm','queued')", (sid,), target_dir=ch["folder"])
+        async with sub_lock(sid):                  # dvojklik zapnout/vypnout: změny a pozastavení videí jedna po druhé
+            before = need_sub(sid)
+            was = bool(before["enabled"])
+            S.db.sub_update(sid, **ch)
+            if "enabled" in ch:                    # pozastavení odběru zastaví i jeho videa ve frontě, zapnutí je obnoví
+                now_on = bool((S.db.sub_get(sid) or {}).get("enabled"))      # vždy podle poslední hodnoty v databázi
+                if now_on != was:
+                    await asyncio.to_thread(S.runner.pause_subscription_jobs, sid, not now_on)
+            if "folder" in ch and ch["folder"] != before.get("folder"):
+                await asyncio.to_thread(_move_sub_jobs, sid, before.get("folder") or "", ch["folder"])
+        if ch.get("by_playlist") == 0:
+            _forget_playlist_cache(sid)
         return sub_out(S.db.sub_get(sid), S.db.sub_counts())
+
+    sub_locks: dict[int, asyncio.Lock] = {}
+
+    def sub_lock(sid: int) -> asyncio.Lock:
+        return sub_locks.setdefault(int(sid), asyncio.Lock())
+
+    def _forget_playlist_cache(sid: int) -> None:
+        fn = getattr(subscriptions, "forget_playlist_cache", None)
+        if callable(fn):
+            try:
+                fn(sid)
+            except Exception:  # noqa: BLE001
+                log.warning("odběr %s: nepodařilo se zapomenout cache playlistů", sid, exc_info=True)
+
+    def _move_sub_jobs(sid: int, old: str, new: str) -> None:
+        """Už zařazená videa odběru se uloží do nové složky; podsložky (playlisty) se zachovají: <stará>/<playlist> → <nová>/<playlist>."""
+        oldp = _norm_path(old) if old else None
+        for j in S.db.query("select id, target_dir from jobs where sub_id=? and status in ('new','probing','confirm','queued')", (sid,)):
+            td, dest = j.get("target_dir"), new
+            if oldp is not None and td:
+                try:
+                    rel = _norm_path(td).relative_to(oldp)
+                    dest = str(Path(new) / rel) if str(rel) != "." else new
+                except ValueError:
+                    pass
+            if td != dest:
+                S.db.update(j["id"], target_dir=dest)
 
     @app.delete("/api/subscriptions/{sid}")
     async def subs_delete(sid: int, keep_history: bool = True):
@@ -558,6 +852,13 @@ def create_app(app_state) -> FastAPI:
         for j in S.db.query("select id from jobs where sub_id=? and status='running'", (sid,)):
             S.runner.cancel(j["id"])
         await asyncio.to_thread(S.db.sub_delete, sid, keep_history=keep_history)
+        _forget_playlist_cache(sid)
+        sub_locks.pop(int(sid), None)
+        sub_thumb_miss.pop(int(sid), None)
+        try:
+            sub_thumb_path(sid).unlink(missing_ok=True)                 # miniatura smazaného odběru (stejné ID může dostat nový)
+        except OSError:
+            log.warning("odběr %s: miniaturu se nepodařilo smazat", sid, exc_info=True)
         return {"ok": True}
 
     @app.post("/api/subscriptions/{sid}/check")
@@ -615,11 +916,11 @@ def create_app(app_state) -> FastAPI:
                 jobs = S.db.history(q=str(f.get("q") or ""), status=str(f.get("status") or ""), days=int(f.get("days") or 0), limit=10 ** 9, sub=int(f.get("sub") or 0))
             elif body.get("ids"):
                 jobs = [j for j in (S.db.get(int(i)) for i in body["ids"]) if j]
-            else:
-                jobs = S.db.history(limit=10 ** 9)
+            else:                                                    # jen historie zobrazeného odběru (ta se pak i smaže), jinak celá
+                jobs = S.db.history(limit=10 ** 9, sub=int(body.get("view") or 0))
             forgot = await asyncio.to_thread(S.runner.archive_forget_many, [j for j in jobs if j["status"] in ("done", "skipped")])
-        scope = "both" if body.get("scope") == "both" else "here"
-        if isinstance(f, dict):  # hromadně podle aktuálního filtru (hledání, stav, období)
+        scope = "both" if body.get("scope") == "both" or body.get("forget_archive") else "here"    # vyřazená z archivu se mažou úplně: skrytý záznam by odběr
+        if isinstance(f, dict):                                                                       # (podle záznamů úloh odběru) dál bral jako už zařazené video  # hromadně podle aktuálního filtru (hledání, stav, období)
             n = await asyncio.to_thread(S.db.delete_history_matching, str(f.get("q") or ""), str(f.get("status") or ""), int(f.get("days") or 0), int(f.get("sub") or 0), scope)
         else:
             n = await asyncio.to_thread(S.db.delete_history, body.get("ids"), int(body.get("view") or 0), scope)
@@ -662,6 +963,7 @@ def create_app(app_state) -> FastAPI:
                 size = 0
             if size > MAX_RESTORE_BYTES:
                 return JSONResponse({"detail": "záloha je příliš velká"}, status_code=413)
+            # (podrobnou kontrolu – i bez Content-Length a volné místo v dočasné složce – dělá vnější vrstva BodyLimit)
         return await call_next(request)
 
     @app.get("/api/restore")
@@ -1097,10 +1399,24 @@ def create_app(app_state) -> FastAPI:
         return {"values": S.settings.all(), "defaults": DEFAULTS, "choices": CHOICES,
                 "locked": S.settings.locked_keys(), "has_password": S.secrets.has_password(),
                 "telegram_token_set": bool(S.secrets.telegram_token),
+                "api_token_set": S.secrets.api_token_set(), "api_token_created": S.secrets.api_token_created(),
                 "k2s_login_set": S.secrets.k2s_login() is not None,
                 "cookies_file": {"exists": cp.exists(), "mtime": cp.stat().st_mtime if cp.exists() else None},
                 "cookie_hosts": [{"host": h, "until": u} for h, u in sorted(cookiepolicy.learned(S.data).items())],
                 "docker": in_docker()}
+
+    @app.post("/api/settings/api-token")
+    async def api_token_create():
+        """Nový klíč API jen pro čtení (pro MCP a skripty). Ukáže se jen v odpovědi; starý klíč přestane platit."""
+        token = await asyncio.to_thread(S.secrets.create_api_token)
+        log.info("vytvořen klíč API jen pro čtení")
+        return {"token": token, **settings_out()}
+
+    @app.delete("/api/settings/api-token")
+    async def api_token_revoke():
+        await asyncio.to_thread(S.secrets.revoke_api_token)
+        log.info("klíč API jen pro čtení zrušen")
+        return settings_out()
 
     @app.get("/api/settings")
     async def get_settings():
@@ -1243,7 +1559,9 @@ def create_app(app_state) -> FastAPI:
         if not isinstance(d, dict):
             raise HTTPException(400, "Neplatný soubor nastavení.")
         # cizí soubor nesmí změnit zdroj aktualizací, dostupnost ze sítě, Telegram ani adresu kontrolního videa
-        skip = {"network_access", "app_update_repo", "app_update_mode", "telegram_chat_id", "selftest_url", "cookies_mode"}
+        # ani povolené uživatele bota, weby, kam jdou cookies, a cesty (kam se ukládá) – ty patří k tomuto počítači
+        skip = {"network_access", "app_update_repo", "app_update_mode", "telegram_chat_id", "telegram_user_ids", "selftest_url", "cookies_mode",
+                "cookies_always_hosts", "download_dir", "temp_dir", "auto_backup_dir", "catalog_thumbs_dir"}
         if in_docker():
             skip |= {"port", "host"}                                           # mapování portů a healthcheck kontejneru mají pevný port
         changes = {k: v for k, v in d.items() if k in DEFAULTS and k not in locked and k not in skip}
@@ -1289,6 +1607,16 @@ def create_app(app_state) -> FastAPI:
             if os.stat(anc).st_dev == os.stat("/").st_dev:
                 raise HTTPException(400, "Tahle složka neleží na svazku připojeném do kontejneru.")
 
+    def _fs_not_in_data(p: Path) -> None:
+        """Datová složka aplikace (enginy, nastavení, logy, obnova…) se přes prohlížeč složek nemění."""
+        try:
+            data = Path(S.data).resolve()
+            rp = p.resolve()
+        except (OSError, RuntimeError):
+            raise HTTPException(400, "Cestu nelze ověřit.")
+        if rp == data or data in rp.parents:
+            raise HTTPException(400, "Uvnitř datové složky aplikace nelze vytvářet ani přejmenovávat složky.")
+
     @app.post("/api/fs/mkdir")
     async def fs_mkdir(req: Request):
         """Vytvoří novou složku uvnitř zadané složky (jen jedna úroveň, existující složku nepřepíše)."""
@@ -1300,6 +1628,7 @@ def create_app(app_state) -> FastAPI:
             if not parent.is_absolute() or not parent.is_dir():
                 raise HTTPException(400, "Nadřazená složka neexistuje.")
             _fs_on_volume(parent)
+            _fs_not_in_data(parent)
             target = parent / name
             if target.exists():
                 raise HTTPException(409, "Složka s tímto názvem už existuje.")
@@ -1327,6 +1656,7 @@ def create_app(app_state) -> FastAPI:
             if not src.is_absolute() or not src.is_dir() or src == Path(src.anchor):
                 raise HTTPException(400, "Tuhle složku nelze přejmenovat.")
             _fs_on_volume(src)
+            _fs_not_in_data(src)
             old = str(src)
             for root in protected:
                 if root == old or root.startswith(old.rstrip("/") + "/"):
@@ -1346,6 +1676,79 @@ def create_app(app_state) -> FastAPI:
             return {"path": str(target), "old": old}
         res = await fs_call(ren, timeout=30.0)
         res["updated"] = await asyncio.to_thread(S.db.rename_refs, res.pop("old"), res["path"])
+        return res
+
+    # ------------------------------------------------------------ diagnostika (jen čtení; pro MCP a hledání příčin)
+    @app.get("/api/diag/env")
+    async def diag_env():
+        return await asyncio.to_thread(diag.environment, S)
+
+    @app.get("/api/diag/archive")
+    async def diag_archive(q: str = ""):
+        if not q.strip():
+            raise HTTPException(400, "Zadejte adresu nebo ID videa.")
+        return await asyncio.to_thread(diag.archive_check, S.data, q[:500])
+
+    @app.get("/api/diag/job/{jid}")
+    async def diag_job(jid: int):
+        r = await asyncio.to_thread(diag.job_detail, S, jid)
+        if r is None:
+            raise HTTPException(404, "Úloha neexistuje.")
+        return r
+
+    @app.get("/api/diag/subscription/{sid}")
+    async def diag_sub(sid: int):
+        r = await asyncio.to_thread(diag.subscription, S, sid)
+        if r is None:
+            raise HTTPException(404, "Odběr neexistuje.")
+        return r
+
+    # ------------------------------------------------------------ MCP server ke stažení (jen přihlášená relace, ne klíč API)
+    @app.get("/api/mcp/server")
+    async def mcp_server_file(download: int = 0):
+        """Samostatný soubor MCP serveru přesně pro tuto verzi aplikace (popis, nástroje a použití jsou v jeho úvodu)."""
+        from . import mcp_server
+        p = Path(mcp_server.__file__)
+        text = await asyncio.to_thread(p.read_text, "utf-8")
+        headers = {"Content-Disposition": 'attachment; filename="viddown_mcp_server.py"'} if download else {}
+        return Response(text, media_type="text/plain; charset=utf-8", headers=headers)
+
+    # ------------------------------------------------------------ logy aplikace
+    def log_args(hours, level, q):
+        try:
+            h = float(hours)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "Neplatné stáří logu.")
+        if not (0 <= h <= 24 * 3650):
+            raise HTTPException(400, "Neplatné stáří logu.")
+        lv = (level or "").upper()
+        if lv and lv not in applogs.LEVELS:
+            raise HTTPException(400, "Neplatná úroveň logu.")
+        return h, lv, (q or "")[:200]
+
+    @app.get("/api/logs")
+    async def logs_get(hours: str = "24", level: str = "", q: str = "", limit: int = 2000):
+        h, lv, qq = log_args(hours, level, q)
+        return await asyncio.to_thread(applogs.read, S.data, h, lv, qq, limit)
+
+    @app.get("/api/logs/export")
+    async def logs_export(hours: str = "24", level: str = "", q: str = ""):
+        h, lv, qq = log_args(hours, level, q)
+        name = f"viddown-logy-{time.strftime('%Y-%m-%d_%H%M')}.txt"
+        return StreamingResponse(applogs.export(S.data, h, lv, qq), media_type="text/plain; charset=utf-8",
+                                 headers={"Content-Disposition": f'attachment; filename="{name}"'})
+
+    @app.post("/api/logs/clear")
+    async def logs_clear(req: Request):
+        try:
+            body = await req.json()
+            h = float(body.get("older_than_hours", 0))
+        except (TypeError, ValueError, AttributeError):
+            raise HTTPException(400, "Neplatné stáří logu.")
+        if not (0 <= h <= 24 * 3650):
+            raise HTTPException(400, "Neplatné stáří logu.")
+        res = await asyncio.to_thread(applogs.clear, S.data, h)
+        log.info("logy: smazáno %d záznamů starších než %s, ponecháno %d", res["removed"], f"{h:g} h" if h else "—(vše)", res["kept"])
         return res
 
     # ------------------------------------------------------------ enginy
@@ -1454,4 +1857,17 @@ def create_app(app_state) -> FastAPI:
     async def favicon():
         return FileResponse(WEB / "icon.svg", media_type="image/svg+xml")
 
+    def body_rule(method: str, path: str):
+        if method in ("GET", "HEAD", "OPTIONS") or not path.startswith("/api/"):
+            return None
+        if method == "POST" and path == "/api/restore":
+            return MAX_RESTORE_BYTES, "Záloha je příliš velká.", tempfile.gettempdir()
+        if method == "POST" and path == "/api/settings/import":
+            return MAX_SETTINGS_BYTES + MULTIPART_SLACK, "Soubor nastavení je příliš velký.", None
+        if method == "POST" and path == "/api/settings/cookies":
+            return MAX_COOKIES_BYTES + MULTIPART_SLACK, "Soubor s cookies je příliš velký.", None
+        return MAX_BODY_BYTES, "Požadavek je příliš velký.", None
+
+    # přidáno jako poslední = nejvnější vrstva: velikost těla se ověří dřív, než ho kterákoli jiná vrstva začne číst
+    app.add_middleware(BodyLimit, rule=body_rule)
     return app

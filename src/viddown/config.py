@@ -12,6 +12,7 @@ import json
 import logging
 import os
 import re
+import time
 import secrets as pysecrets
 import shutil
 import sys
@@ -172,7 +173,9 @@ ENV_MAP = {
 
 _lock = threading.RLock()
 
-RANGES = {"port": (1, 65535), "probe_concurrency": (1, 16), "k2s_retry_minutes": (15, 1440), "k2s_captcha_minutes": (5, 120)}           # další meze se přidávají sem; mimo rozsah = chyba při ukládání, oříznutí při čtení
+RANGES = {"port": (1, 65535), "probe_concurrency": (1, 16), "k2s_retry_minutes": (15, 1440), "k2s_captcha_minutes": (5, 120),
+          "history_days": (0, 3650), "min_free_gb": (0, 1_000_000), "auto_retry_attempts": (0, 20),
+          "sleep_min": (0, 3600), "sleep_max": (0, 3600)}           # další meze se přidávají sem; mimo rozsah = chyba při ukládání, oříznutí při čtení
 
 
 SLEEP_HOSTS_MAX = 50
@@ -354,6 +357,17 @@ class Settings:
                 if k == "channel_tabs" and any(x not in ("videos", "shorts", "streams") for x in val):
                     raise ValueError("channel_tabs must be videos/shorts/streams")
                 current[k] = val
+            if "sleep_min" in changes or "sleep_max" in changes:          # pauza mezi videy: náhodně z <min, max>
+                lo = _coerce(DEFAULTS["sleep_min"], current.get("sleep_min", DEFAULTS["sleep_min"]))
+                hi = _coerce(DEFAULTS["sleep_max"], current.get("sleep_max", DEFAULTS["sleep_max"]))
+                if hi < lo:
+                    if "sleep_min" in changes and "sleep_max" in changes:
+                        raise ValueError("sleep_max must be >= sleep_min")
+                    # GUI ukládá po jednom poli: druhá mez se dorovná (jinak by zvýšení „od“ nad „do“ nešlo uložit)
+                    if "sleep_min" in changes:
+                        current["sleep_max"] = lo
+                    else:
+                        current["sleep_min"] = hi
             tmp = self.path.with_suffix(".tmp")
             with open(tmp, "w", encoding="utf-8") as f:                 # fsync: po výpadku proudu nezůstane prázdný soubor
                 f.write(json.dumps(current, indent=2, ensure_ascii=False))
@@ -491,12 +505,43 @@ class Secrets:
     def check_password(self, password: str) -> bool:
         env = os.environ.get("VIDDOWN_PASSWORD")
         if env:
+            if placeholder_password(env):                                # ukázkové heslo z README/compose: nikdo se jím nepřihlásí
+                warn_placeholder_password()
+                return False
             return pysecrets.compare_digest(env.encode(), password.encode())            # bajty: str s diakritikou by vyhodil TypeError
         d = self._load()
         if not d.get("password_hash"):
             return False
         h = hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(d["password_salt"]), 200_000).hex()
         return pysecrets.compare_digest(h.encode(), d["password_hash"].encode())
+
+    # --- klíč API jen pro čtení (MCP, skripty): ukládá se jen otisk, samotný klíč se ukáže jednou při vytvoření
+    def api_token_set(self) -> bool:
+        return bool(self._load().get("api_token_hash"))
+
+    def create_api_token(self) -> str:
+        """Nový klíč (starý přestane platit). Vrací ho jen tady; v souboru zůstane jen SHA-256 otisk."""
+        d = self._load()
+        token = "vdr_" + pysecrets.token_urlsafe(32)
+        d["api_token_hash"] = hashlib.sha256(token.encode()).hexdigest()
+        d["api_token_created"] = time.time()
+        self._save(d)
+        return token
+
+    def revoke_api_token(self) -> None:
+        d = self._load()
+        d.pop("api_token_hash", None)
+        d.pop("api_token_created", None)
+        self._save(d)
+
+    def api_token_created(self) -> float | None:
+        return self._load().get("api_token_created")
+
+    def check_api_token(self, token: str) -> bool:
+        h = self._load().get("api_token_hash")
+        if not h or not token:
+            return False
+        return pysecrets.compare_digest(hashlib.sha256(token.encode()).hexdigest().encode(), h.encode())
 
     def rotate_session(self) -> None:
         """Nový klíč sezení: všechny dosud vydané cookies přestanou platit (změna hesla, odhlášení)."""
@@ -512,6 +557,23 @@ class Secrets:
             d["session_key"] = pysecrets.token_hex(32)
             self._save(d)
         return d["session_key"]
+
+
+PLACEHOLDER_PASSWORDS = {"ZMENTE-TOTO-HESLO"}                         # ukázka z README a docker-compose (veřejně známá)
+_placeholder_warned = False
+
+
+def placeholder_password(pw: str | None) -> bool:
+    return (pw or "").strip().upper() in PLACEHOLDER_PASSWORDS
+
+
+def warn_placeholder_password() -> None:
+    """Jednou za běh zaloguje, že VIDDOWN_PASSWORD je ukázkové heslo (přihlášení s ním je odmítnuto)."""
+    global _placeholder_warned
+    if not _placeholder_warned:
+        _placeholder_warned = True
+        logging.getLogger("viddown.config").warning(
+            "VIDDOWN_PASSWORD je ukázkové heslo z návodu (ZMENTE-TOTO-HESLO); přihlášení s ním je odmítnuto. Nastavte vlastní heslo.")
 
 
 def cookies_path() -> Path:

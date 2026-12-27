@@ -14,11 +14,12 @@ import datetime as dt
 import json
 import logging
 import time
+from pathlib import Path
 
 from . import netsafe, pagelist
 from .probe import _flatten
 from .resolvers import ResolveError, ytdlp
-from .util import is_rate_limited, youtube_channel_base
+from .util import is_rate_limited, sanitize_filename, youtube_channel_base
 
 log = logging.getLogger("viddown.subscriptions")
 
@@ -26,6 +27,11 @@ FIRST_RUN_LIMIT = 500      # nejvýše tolik nejnovějších videí se vyhodnot�
 REGULAR_LIMIT = 60         # a při dalších kontrolách
 MAX_FETCH_PER_RUN = 40     # kolik videí bez data se za jednu kontrolu dohledá (plné info je pomalé)
 SEEN_OLD_CAP = 3000
+PLAYLIST_MAP_TTL = 12 * 3600    # jak dlouho se drží úplná mapa „video → playlist“ kanálu (načítá se jen, když kontrola našla nová videa)
+PLAYLIST_REFRESH_GAP = 30 * 60  # nejkratší odstup dvou načtení mapy jednoho odběru (nové video mimo mapu, částečná mapa po chybě)
+PLAYLIST_QUERY_GAP = 1.0        # pauza mezi dotazy na jednotlivé playlisty (YouTube se nezahlcuje)
+MAX_CHANNEL_PLAYLISTS = 60
+_pl_cache: dict[int, tuple[float, dict[str, str], bool]] = {}     # odběr -> (čas, {id videa: název playlistu}, úplná)
 LIVE = ("is_live", "is_upcoming", "post_live")
 
 
@@ -133,6 +139,73 @@ async def list_sources(sub: dict, ctx, limit: int) -> list[list[dict]]:
     return out
 
 
+# ------------------------------------------------------------ podsložky podle playlistů
+async def channel_playlist_map(sub: dict, ctx) -> tuple[dict[str, str], list[str]]:
+    """({id videa: název playlistu}, chyby jednotlivých playlistů) z veřejných playlistů kanálu. Pořadí na záložce Playlisty je od
+    nejnovějšího vytvořeného, takže se prochází od konce a první (tedy nejstarší) playlist videa vyhrává. YouTube u playlistu datum
+    vytvoření nenabízí. Selhat (ResolveError) smí jen načtení seznamu playlistů; chyba jednoho playlistu se zaloguje a přeskočí
+    (mapa je pak částečná). Při omezení dotazů ze strany webu se další playlisty už nezkoušejí."""
+    base = youtube_channel_base(sub["url"])
+    if not base:
+        return {}, []
+    info = await ytdlp.probe(f"{base}/playlists", ctx, playlist_end=MAX_CHANNEL_PLAYLISTS)
+    lists = [e for e in (info.get("entries") or []) if e and e.get("url") and e.get("title")][:MAX_CHANNEL_PLAYLISTS]
+    out: dict[str, str] = {}
+    errors: list[str] = []
+    for i, pl in enumerate(reversed(lists)):                         # od nejstaršího
+        if i and PLAYLIST_QUERY_GAP > 0:
+            await asyncio.sleep(PLAYLIST_QUERY_GAP)
+        try:
+            det = await ytdlp.probe(pl["url"], ctx)
+        except ResolveError as e:
+            log.info("odběr %s: playlist %s se nepodařilo načíst: %s", sub.get("id"), pl["url"], e)
+            errors.append(str(e))
+            if is_rate_limited(str(e)):                              # další dotazy by omezení jen prodlužovaly
+                break
+            continue
+        for v in det.get("entries") or []:
+            vid = str((v or {}).get("id") or "")
+            if vid and vid not in out:
+                out[vid] = str(pl["title"])
+    return out, errors
+
+
+def forget_playlist_cache(sid: int) -> None:
+    """Uvolní mapu playlistů odběru (smazání odběru, vypnuté třídění podle playlistů)."""
+    _pl_cache.pop(int(sid), None)
+
+
+def playlist_cache_info(sid: int) -> dict | None:
+    """Stav mapy playlistů odběru pro diagnostiku (jen čtení)."""
+    got = _pl_cache.get(int(sid))
+    if not got:
+        return None
+    return {"age_s": round(time.time() - got[0]), "videos": len(got[1]), "complete": bool(got[2])}
+
+
+async def playlist_of(sub: dict, ctx, ids: list[str]) -> tuple[dict[str, str], list[str]]:
+    """Mapa pro nová videa `ids` a chyby jednotlivých playlistů (prázdné, když se použila mapa z paměti).
+
+    Úplná mapa se drží `PLAYLIST_MAP_TTL`; když v ní některé z nových videí chybí, načte se znovu, ale nejdřív `PLAYLIST_REFRESH_GAP`
+    po předchozím načtení (jinak se použije mapa z paměti a video mimo mapu jde do hlavní složky). Částečná mapa (některý playlist
+    selhal) se zkusí načíst znovu už po `PLAYLIST_REFRESH_GAP`. Chyba seznamu playlistů se předá volajícímu (videa se pak nezařadí
+    do špatné složky) a mapa z paměti zůstává beze změny."""
+    sid = sub["id"]
+    got = _pl_cache.get(sid)
+    now = time.time()
+    if got is not None:
+        age = now - got[0]
+        missing = any(i and i not in got[1] for i in ids)
+        fresh = age <= (PLAYLIST_MAP_TTL if got[2] else PLAYLIST_REFRESH_GAP)
+        if fresh and not (missing and age >= PLAYLIST_REFRESH_GAP):
+            return got[1], []
+    pmap, errors = await channel_playlist_map(sub, ctx)
+    if errors and got is not None:                                   # částečná mapa: videa selhaných playlistů z minula se neztratí
+        pmap = {**got[1], **pmap}
+    _pl_cache[sid] = (time.time(), pmap, not errors)
+    return pmap, errors
+
+
 # ------------------------------------------------------------ kontrola
 async def check(runner, sid: int) -> dict:
     """Zkontroluje odběr. Vrací {"queued": n, "pending": n, "error": text}."""
@@ -197,6 +270,26 @@ async def check(runner, sid: int) -> dict:
             e["date"] = d
             new.append(e)
 
+    by_playlist = is_channel and bool(sub.get("by_playlist"))
+    if not by_playlist:
+        forget_playlist_cache(sid)
+    if new and by_playlist:
+        try:
+            pmap, pl_errors = await playlist_of(sub, ctx, [str(e.get("id") or "") for e in new])
+        except ResolveError as e:                                  # bez mapy by videa skončila ve špatné složce: zkusí se příště
+            log.info("odběr %s: playlisty kanálu se nepodařilo načíst: %s", sid, e)
+            db.sub_update(sid, last_check=now, last_error=f"Playlisty kanálu se nepodařilo načíst: {e}")
+            if is_rate_limited(str(e)):                              # omezení webu platí i pro frontu a ostatní odběry téhož webu
+                runner.note_host_limit(sub["url"], str(e))
+            return {"error": str(e)}
+        for msg in pl_errors:
+            if is_rate_limited(msg):
+                runner.note_host_limit(sub["url"], msg)
+                break
+        for e in new:
+            if pmap.get(str(e.get("id") or "")):
+                e["playlist"] = pmap[str(e["id"])]
+
     if new:                                                       # adresy z cizího feedu: jméno se ověří DNS (jinak by mohlo mířit do místní sítě)
         ok_urls = await asyncio.to_thread(lambda: {e["url"] for e in new if netsafe.host_ok(e["url"])})
         new = [e for e in new if e["url"] in ok_urls]
@@ -211,7 +304,7 @@ async def check(runner, sid: int) -> dict:
         seen_old.update(dict.fromkeys(str(e.get("id") or e["url"]) for e in new))
     seen_json = json.dumps(list(seen_old)[-SEEN_OLD_CAP:])
     if first and len(new) > threshold:
-        pending = [{k: e.get(k) for k in ("url", "id", "title", "thumb_url", "duration", "channel", "date")} for e in new]
+        pending = [{k: e.get(k) for k in ("url", "id", "title", "thumb_url", "duration", "channel", "date", "playlist")} for e in new]
         db.sub_update(sid, last_check=now, last_error=None, seen_old=seen_json, pending=pending)
         log.info("odběr %s: nalezeno %d videí, čeká na potvrzení", sid, len(new))
         return {"queued": 0, "pending": len(new)}
@@ -230,9 +323,12 @@ def queue_entries(db, sub: dict, entries: list[dict]) -> int:
         if e["url"] in active:
             continue
         active.add(e["url"])
+        target = sub["folder"]
+        if e.get("playlist") and target:                              # video z playlistu kanálu jde do podsložky s jeho názvem
+            target = str(Path(target) / sanitize_filename(e["playlist"]))
         db.add(e["url"], source="subscription", status="queued", kind="video", title=e.get("title"),
                thumb_url=e.get("thumb_url"), channel=e.get("channel") or sub.get("title"), duration=e.get("duration"),
-               sub_id=sub["id"], target_dir=sub["folder"], auto_confirm=1,
+               sub_id=sub["id"], target_dir=target, auto_confirm=1,
                info={"id": e.get("id"), "title": e.get("title"), "upload_date": e.get("date")})
         n += 1
     return n

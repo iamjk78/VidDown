@@ -166,6 +166,26 @@ def spawn_apply(st) -> asyncio.Task:
     return task
 
 
+def _busy(st) -> list[int]:
+    """Úlohy, kvůli kterým se restart odkládá. Úloha Keep2Share, která jen čeká (odpočet, limit, captcha – stage „wait“
+    či „captcha“), se nepočítá: při vypnutí se přeruší a vrátí do fronty (Runner.shutdown, po startu DB.recover) a čekání
+    po restartu začne znovu. Nevyřízená captcha se tím zahodí; po startu přijde nová."""
+    runner = st.runner
+    out = []
+    for jid in list(runner.running):
+        is_k2s = getattr(runner, "is_k2s", None)
+        db = getattr(st, "db", None)
+        if is_k2s is not None and db is not None:
+            try:
+                j = db.get(jid)
+            except Exception:  # noqa: BLE001 - při chybě čtení se úloha počítá jako běžící (bezpečnější)
+                j = None
+            if j and is_k2s(j.get("url") or "") and j.get("stage") in ("wait", "captcha"):
+                continue
+        out.append(jid)
+    return out
+
+
 async def apply_when_idle(st) -> str:
     """Měkce pozastaví frontu (běžící stahování doběhnou), počká a restartuje. Vrací: restarting | postponed | cancelled | busy."""
     if _APPLYING["on"]:
@@ -184,7 +204,7 @@ async def apply_when_idle(st) -> str:
             db.kv_set("queue_pause_hard", False)
         db.kv_set("update_resume", not paused_before)        # jen když jsme frontu pozastavili my
         started = time.time()
-        while st.runner.running:
+        while _busy(st):
             await asyncio.sleep(POLL)
             if not db.kv_get("queue_paused", False):         # uživatel frontu obnovil: chce stahovat, restart zrušen
                 db.kv_set("update_resume", False)

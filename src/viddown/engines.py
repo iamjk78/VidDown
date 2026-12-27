@@ -8,6 +8,7 @@ Když spravovaná verze neexistuje, použije se program ze systémové PATH.
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
 import json
 import logging
@@ -54,6 +55,40 @@ def _download(url: str, dest: Path, timeout=600) -> None:
         shutil.copyfileobj(r, f, 1024 * 1024)
 
 
+def _sha256_file(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+_HEX64 = re.compile(r"(?<![0-9A-Fa-f])[0-9A-Fa-f]{64}(?![0-9A-Fa-f])")
+
+
+def _parse_checksum(text: str, asset: str, single: bool = False) -> str | None:
+    """Najde SHA-256 pro `asset` v textu kontrolního souboru.
+
+    Řádky „<sha256>  <soubor>“ / „<sha256> *<soubor>“ (formát sha256sum, např. SHA2-256SUMS u yt-dlp);
+    jméno se porovnává bez cesty. `single=True` znamená soubor patřící jen tomuto assetu
+    (`<asset>.sha256sum` u deno): tam stačí, že obsahuje jediný hash (i bez jména nebo ve výpisu
+    PowerShellu Get-FileHash, kde je cesta jiná nebo zalomená).
+    """
+    found = set()
+    for line in text.splitlines():
+        m = _HEX64.search(line)
+        if not m:
+            continue
+        h = m.group(0).lower()
+        rest = line[m.end():].strip().lstrip("*").strip()
+        if rest.replace("\\", "/").rsplit("/", 1)[-1] == asset:
+            return h
+        found.add(h)
+    if single and len(found) == 1:
+        return found.pop()
+    return None
+
+
 def _vkey(v: str) -> tuple:
     """Porovnatelný klíč verze: '9.0.1' > '6.1.1', '2026.11.05' > '2026.10.26'."""
     return tuple(int(x) for x in re.findall(r"\d+", v or "")[:4]) or (0,)
@@ -64,6 +99,9 @@ def _chmod_x(p: Path) -> None:
         p.chmod(p.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
     except OSError:
         pass
+
+
+BOT_CHECK = re.compile(r"confirm you(?:'|’)?(?:re| are) not a bot", re.I)
 
 
 def _run(cmd: list[str], timeout=60, env=None) -> tuple[int, str]:
@@ -175,6 +213,62 @@ class Engine:
     def install_release(self, rel: Release, target: Path) -> None:
         raise NotImplementedError
 
+    def _checksum_source(self, rel: Release, asset: str) -> tuple[str, bool] | None:
+        """(název kontrolního souboru ve vydání, patří-li jen tomuto assetu) nebo None, když engine součty nevydává."""
+        return None
+
+    def verify_download(self, rel: Release, asset: str, path: Path) -> bool:
+        """Ověří SHA-256 staženého `asset` proti kontrolnímu souboru ze STEJNÉHO vydání na GitHubu.
+
+        Co to chrání: poškozené/useknuté stažení a podvržený soubor na cestě nebo na CDN (asset
+        se stahuje z jiné adresy než malý kontrolní soubor, oba přes HTTPS z GitHubu).
+        Co to NEchrání: kompromitaci samotného vydání (útočník s přístupem k repozitáři nahraje
+        podvržený program i odpovídající součet) – na to by byl potřeba podpis s klíčem mimo vydání.
+
+        Neshoda → soubor se smaže a vyhodí se RuntimeError (instalace se zastaví, aktivní verze zůstává).
+        Chybějící nebo nestažitelný kontrolní soubor → varování v logu enginu a pokračuje se bez ověření.
+        Vrací True, když byl soubor ověřen.
+        """
+        src = self._checksum_source(rel, asset)
+        if src is None:
+            return False
+        sums_name, single = src
+        reason = None
+        expected = None
+        if sums_name not in rel.assets:
+            reason = f"vydání {rel.version} nemá kontrolní soubor {sums_name}"
+        else:
+            sums_path = path.parent / f".{sums_name}.tmp"
+            try:
+                _download(rel.assets[sums_name], sums_path, timeout=60)
+                text = sums_path.read_text(encoding="utf-8", errors="replace")
+                expected = _parse_checksum(text, asset, single=single)
+                if expected is None:
+                    reason = f"v {sums_name} chybí součet pro {asset}"
+            except Exception as ex:  # noqa: BLE001
+                reason = f"kontrolní soubor {sums_name} nejde stáhnout ({ex})"
+            finally:
+                try:
+                    sums_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if expected is None:
+            msg = f"VAROVÁNÍ: {reason} – {asset} se instaluje bez ověření kontrolního součtu"
+            log.warning("%s: %s", self.name, msg)
+            self.mgr.log(self.name, msg)
+            return False
+        actual = _sha256_file(path)
+        if actual != expected:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            raise RuntimeError(f"{self.name}: kontrolní součet SHA-256 souboru {asset} (vydání {rel.version}) "
+                               f"nesouhlasí (očekáváno {expected[:16]}…, staženo {actual[:16]}…); stažený soubor "
+                               f"zahozen, aktualizace se neprovede a zůstává předchozí verze")
+        self.mgr.log(self.name, f"kontrolní součet SHA-256 souboru {asset} ověřen")
+        return True
+
     # ---------------------------------------------------- test
     def test(self, version: str | None) -> tuple[bool, str]:
         raise NotImplementedError
@@ -238,7 +332,12 @@ class YtDlp(Engine):
         a = self._asset()
         if a not in rel.assets:
             raise RuntimeError(f"yt-dlp: vydání {rel.version} nemá soubor {a}")
-        _download(rel.assets[a], target / ("yt-dlp" + EXE))
+        dest = target / ("yt-dlp" + EXE)
+        _download(rel.assets[a], dest)
+        self.verify_download(rel, a, dest)
+
+    def _checksum_source(self, rel, asset):
+        return "SHA2-256SUMS", False      # společný soubor vydání: „<sha256>  <název assetu>“ na řádek
 
     def test(self, version):
         exe = self.bin_path(version=version) if version else self.bin_path()
@@ -259,9 +358,32 @@ class YtDlp(Engine):
         ff = self.mgr.get("ffmpeg").bin_path()
         if ff:
             cmd[1:1] = ["--ffmpeg-location", ff]
-        code, out2 = _run(cmd, timeout=180)
+        ck = None
+        cookies = self.mgr.root.parent / "cookies.txt"
+        if self.mgr.settings.get("cookies_mode") == "file" and cookies.exists():     # test jako skutečné stahování: s nahranými cookies
+            try:
+                fd, tmp = tempfile.mkstemp(prefix="vd-test-cookies-", suffix=".txt")
+                os.close(fd)
+                ck = Path(tmp)
+                shutil.copyfile(cookies, ck)                                          # soukromá kopie: yt-dlp si soubor po skončení přepisuje
+                cmd[1:1] = ["--cookies", str(ck)]
+            except OSError:
+                if ck is not None:                                                    # kopie selhala: prázdný dočasný soubor po mkstemp nenechat
+                    try:
+                        ck.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                ck = None
+        try:
+            code, out2 = _run(cmd, timeout=180)
+        finally:
+            if ck is not None:
+                ck.unlink(missing_ok=True)
         if code != 0:
             err = next((l for l in out2.splitlines() if l.startswith("ERROR")), out2.strip()[-300:])
+            if BOT_CHECK.search(err):       # YouTube blokuje IP adresu (kontrola robota): yt-dlp samotný funguje, nová verze se kvůli tomu nezamítá
+                return True, ("OK (YouTube pro tuto IP adresu žádá přihlášení, test videa není možný; yt-dlp běží, "
+                              "ale stažení videa touto verzí nebylo funkčně ověřeno)")
             return False, f"metadata testovací URL: {err}"
         try:
             j = json.loads(out2[out2.index("{"):])
@@ -283,6 +405,9 @@ class Deno(Engine):
         triple = {"darwin": "apple-darwin", "win32": "pc-windows-msvc"}.get(sys.platform, "unknown-linux-gnu")
         return f"deno-{arch}-{triple}.zip"
 
+    def _checksum_source(self, rel, asset):
+        return f"{asset}.sha256sum", True  # u každého assetu vlastní soubor se součtem
+
     def parse_version(self, out):
         m = re.search(r"deno (\S+)", out)
         return m.group(1) if m else super().parse_version(out)
@@ -293,6 +418,7 @@ class Deno(Engine):
             raise RuntimeError(f"deno: vydání {rel.version} nemá soubor {a}")
         z = target / a
         _download(rel.assets[a], z)
+        self.verify_download(rel, a, z)
         with zipfile.ZipFile(z) as zf:
             zf.extract("deno" + EXE, target)
         z.unlink()
